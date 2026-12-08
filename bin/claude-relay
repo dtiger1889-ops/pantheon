@@ -8,7 +8,6 @@ prompt (`5;10;5M5;10;5M...`, reproduced). Where real input gets split is inferre
 the MSYS2 pty and Windows console layer between the pane and claude.exe. Plain motion (no button
 held) does nothing in Claude, so the relay drops those reports before they reach that layer;
 clicks, wheel, drags, keys and pasted text pass through unchanged.
-Repro and evidence: docs/mouse-motion-junk.md.
 """
 import errno
 import fcntl
