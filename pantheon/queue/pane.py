@@ -21,6 +21,7 @@ import functools
 import logging
 import os
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -88,7 +89,22 @@ def phone_tab_name(cfg, name: str) -> str:
     if name == owner.queue_view:
         return owner.queue_short
     return PHONE_TAB_NAMES.get(name, name)
-SUMMARY_LINES = 2    # a summary wraps to two lines, then trails off with an ellipsis
+LAUNCH_GRACE_SECONDS = 15.0   # least time a launched agent still counts toward max_agents
+
+
+def launch_grace(cfg) -> float:
+    """How long a launch that just succeeded still counts toward max_agents: past the
+    supervisor's next refresh (it refreshes every `refresh_seconds`, at least 1, 5 when 0),
+    since `agent_rows()` shows the new agent only after that, and never under 15 seconds."""
+    interval = max(1, int(getattr(cfg, "refresh_seconds", 0) or 5))
+    return max(LAUNCH_GRACE_SECONDS, interval + 10.0)
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+SUMMARY_LINES = 2   # a summary wraps to two lines, then trails off with an ellipsis
 # decision 5: the toolbar collapses only when it does not fit (`RowToolbar.set_actions(width=)`);
 # the pane no longer computes its own `collapsed=` threshold -- it reads `RowToolbar.collapsed` back
 # (`_toolbar_collapsed` below) wherever behaviour used to branch on `TOOLBAR_COLLAPSE_AT`.
@@ -330,6 +346,7 @@ class QueuePane(KeepAlive, Widget):
         self._message_style: Optional[str] = None
         self.rows_on_screen: list[TaskRow] = []
         self._starting: set[str] = set()      # ids of tasks with a launch in flight
+        self._recent_starts: dict[str, float] = {}   # id -> when its launch succeeded (monotonic)
         self.providers: dict = {}
         self._marks: dict = {}
         self._last_body_text: Optional[str] = None   # perf sweep item 3: skip a no-op redraw
@@ -1297,7 +1314,7 @@ class QueuePane(KeepAlive, Widget):
             return self._say("that task is already starting; give it a moment")
         refusal = launch_mod.guard(row, self.cfg, self.agent_rows(), provider_name,
                                    self.providers.keys(), confirmed=confirmed,
-                                   in_flight=len(self._starting))
+                                   in_flight=self._in_flight())
         if refusal is not None:
             if refusal.needs_confirm:
                 self.app.push_screen(
@@ -1313,6 +1330,15 @@ class QueuePane(KeepAlive, Widget):
         # In a thread: the Claude launch waits on tmux for many seconds, and the deck must not
         # freeze while it does.
         self.run_worker(functools.partial(self._launch, row, provider, interactive), thread=True)
+
+    def _in_flight(self) -> int:
+        """Launches under way plus launches that just succeeded and may not be in the
+        supervisor's list yet; expired ones are dropped here."""
+        now = _now()
+        grace = launch_grace(self.cfg)
+        self._recent_starts = {k: t for k, t in self._recent_starts.items()
+                               if now - t < grace}
+        return len(self._starting | set(self._recent_starts))
 
     def _work_confirmed(self, provider_name: str, interactive: Optional[bool], row_id: str,
                         confirmed: Optional[bool]) -> None:
@@ -1333,6 +1359,8 @@ class QueuePane(KeepAlive, Widget):
 
     def _done(self, result, fallback: str, row_id: Optional[str] = None) -> None:
         self._starting.discard(row_id)
+        if result is not None and result.ok and row_id is not None:
+            self._recent_starts[row_id] = _now()
         if result is None:
             self._say(fallback, warn=True)
         else:

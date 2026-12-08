@@ -188,9 +188,13 @@ def _apply_overrides(app, preset: str, raw_theme) -> None:
     try:
         from .appearance import palette
 
+        from textual.color import Color
+
         known = {k: v for k, v in overrides.items() if k in palette.TOKEN_NAMES}
         if not known:
             return
+        for value in known.values():
+            Color.parse(str(value))      # raises on a value that is no colour: keep the preset
         tokens = palette.resolved_tokens(preset, known)
         app.register_theme(palette.make_theme("pantheon-custom", tokens, dark=palette.PRESET_DARK.get(preset, True)))
         app.theme = "pantheon-custom"

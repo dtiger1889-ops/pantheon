@@ -150,3 +150,80 @@ async def test_a_launch_in_flight_counts_toward_the_max_agents_limit(tmp_path, m
         await pilot.pause()
         assert len(seen) == 1
         assert app.pane._starting == set()
+
+
+@drives_the_screen
+async def test_a_finished_launch_keeps_its_slot_until_the_supervisor_list_catches_up(tmp_path, monkeypatch):
+    """The launch call returned but `agent_rows()` is still empty (the supervisor refreshes on its
+    own timer): a second press inside the grace is refused, one after it is allowed."""
+    from pantheon.queue import pane as pane_mod
+
+    cfg = dataclasses.replace(_cfg(tmp_path), max_agents=1)
+    app = _app(tmp_path, monkeypatch, cfg=cfg, providers={"claude": StandIn("claude")})
+    clock = [1000.0]
+    monkeypatch.setattr(pane_mod, "_now", lambda: clock[0])
+    seen: list[str] = []
+
+    def dispatch(row, cfg_, provider, interactive=None, briefing_text=None):
+        seen.append(row.id)
+        return LaunchResult(ok=True, where="tmux", message="started it")
+
+    monkeypatch.setattr(launch_mod, "dispatch", dispatch)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _pick(pilot, "newcomer")
+        await pilot.press("w")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(seen) == 1 and app.pane.agent_rows() == []
+        await _pick(pilot, "enclosures")
+        await pilot.press("w")
+        await pilot.pause()
+        assert "limit 1" in app.pane.message and len(seen) == 1
+        clock[0] += pane_mod.launch_grace(cfg) + 1
+        await pilot.press("w")
+        await pilot.pause()
+        assert isinstance(app.screen, Confirm)      # not refused for the limit: the slot is free
+        await pilot.press("y")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert len(seen) == 2
+
+
+def test_the_launch_grace_outlasts_a_slow_supervisor_refresh(tmp_path):
+    """The supervisor refreshes every `refresh_seconds` (at least 1, 5 when 0): the slot must stay
+    counted past its next refresh, so a 60-second refresh holds it longer than 15 seconds."""
+    from pantheon.queue import pane as pane_mod
+
+    base = _cfg(tmp_path)
+    slow = dataclasses.replace(base, refresh_seconds=60)
+    assert pane_mod.launch_grace(slow) > 60
+    manual = dataclasses.replace(base, refresh_seconds=0)
+    assert pane_mod.launch_grace(manual) >= pane_mod.LAUNCH_GRACE_SECONDS
+
+
+@drives_the_screen
+async def test_a_failed_launch_frees_its_slot_at_once(tmp_path, monkeypatch):
+    cfg = dataclasses.replace(_cfg(tmp_path), max_agents=1)
+    app = _app(tmp_path, monkeypatch, cfg=cfg, providers={"claude": StandIn("claude")})
+    seen: list[str] = []
+
+    def dispatch(row, cfg_, provider, interactive=None, briefing_text=None):
+        seen.append(row.id)
+        return LaunchResult(ok=False, where="tmux", message="no")
+
+    monkeypatch.setattr(launch_mod, "dispatch", dispatch)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _pick(pilot, "newcomer")
+        await pilot.press("w")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await _pick(pilot, "enclosures")
+        await pilot.press("w")
+        await pilot.pause()
+        assert isinstance(app.screen, Confirm)      # not refused for the limit: the slot is free
+        await pilot.press("y")
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert len(seen) == 2

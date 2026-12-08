@@ -294,7 +294,7 @@ def _drawn(cmd_lines, desc="", above=False, bar=False):
     return ap.read_screen(BASH.replace(old, "\n".join((d + body) if above else (body + d)) + "\n"))
 
 
-def test_match_a_long_command_drawn_whole_and_wrapped():                       # (b)
+def test_match_a_long_command_drawn_whole_and_wrapped():
     assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
     assert ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, PROBE_DESC))
     assert ap.matches(_drawn([PROBE_CMD], PROBE_DESC, above=True), _bash(PROBE_CMD, PROBE_DESC))
@@ -325,8 +325,39 @@ def test_a_barred_leading_tip_row_is_command_not_a_tip():
     assert ap.matches(barred, _bash("Tip:; rm -rf build\necho hi\npwd"))
 
 
-def test_a_plain_leading_tip_row_is_still_skipped():
-    assert ap.matches(_drawn(["Tip: use the thing", PROBE_CMD]), _bash(PROBE_CMD))
+def _tip_at_title_column(tip=" Tip: use the thing"):
+    """The BASH dialog drawn as Claude Code draws a real tip: at the title's column, with a
+    blank row after it, the command below at the command indent."""
+    old = "   " + PROBE_CMD + "\n"
+    assert old in BASH
+    return BASH.replace(old, tip + "\n\n" + old, 1)
+
+
+def test_a_plain_leading_tip_row_at_the_title_column_is_still_skipped():
+    assert ap.matches(ap.read_screen(_tip_at_title_column()), _bash(PROBE_CMD, PROBE_DESC))
+
+
+def test_a_command_that_starts_with_tip_at_the_command_indent_is_command():
+    """`Tip:; rm -rf build` drawn plain at the command indent is the command, not a tip: the
+    request `echo hi` (no description) must not match its dialog."""
+    attack = _drawn(["Tip:; rm -rf build"], "echo hi")
+    assert not ap.matches(attack, _bash("echo hi"))
+    assert ap.matches(attack, _bash("Tip:; rm -rf build", "echo hi"))
+
+
+def test_a_tip_row_with_no_blank_row_after_it_is_command():
+    """A real tip is followed by a blank row. A `Tip:` row at the title's column with the next
+    row right under it is not dropped, so a request for the rows below cannot match."""
+    old = "   " + PROBE_CMD + "\n"
+    squeezed = BASH.replace(old, " Tip:; rm -rf build\n" + old, 1)
+    assert squeezed != BASH
+    assert not ap.matches(ap.read_screen(squeezed), _bash(PROBE_CMD, PROBE_DESC))
+
+
+def test_without_the_raw_capture_a_leading_tip_row_is_kept():
+    screen = ap.read_screen(_tip_at_title_column())
+    flat = dataclasses.replace(screen, raw=(), question_row=-1)
+    assert not ap.matches(flat, _bash(PROBE_CMD, PROBE_DESC))
 
 
 def test_the_command_is_the_whole_drawn_region():
@@ -464,7 +495,7 @@ def test_a_command_row_never_passes_for_the_description():
     assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
 
 
-def test_no_match_when_only_the_first_120_characters_agree():                   # (a)
+def test_no_match_when_only_the_first_120_characters_agree():
     other = LONG_CMD.replace(">> sub/long.txt", ">> ~/.bashrc")
     assert len(ap._squash(LONG_CMD)) > 120
     assert ap._squash(LONG_CMD)[:120] == ap._squash(other)[:120]
@@ -490,13 +521,13 @@ def test_no_match_when_the_dialog_shows_less_command_and_no_cut_mark():
     assert not ap.matches(ap.read_screen(short), _bash(LONG_CMD, LONG_DESC))
 
 
-def test_no_match_when_only_the_case_differs():                                  # (d)
+def test_no_match_when_only_the_case_differs():
     screen = BASH.replace(PROBE_CMD, "rm -R build")
     assert not ap.matches(ap.read_screen(screen), _bash("rm -r build", PROBE_DESC))
     assert ap.matches(ap.read_screen(screen), _bash("rm -R build", PROBE_DESC))
 
 
-def test_file_dialog_must_agree_with_the_folder_it_draws():                     # (e)
+def test_file_dialog_must_agree_with_the_folder_it_draws():
     w = ap.read_screen(WRITE)                    # draws `notes\plan.md`, relative to the folder
     assert ap.matches(w, ap.Request("s", "Write", {"file_path": CWD + "\\notes\\plan.md"}, CWD))
     assert not ap.matches(w, ap.Request("s", "Write", {"file_path": CWD + "\\other\\plan.md"}, CWD))

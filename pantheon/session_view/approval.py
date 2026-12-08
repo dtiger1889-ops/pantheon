@@ -602,8 +602,10 @@ def _region(prompt: ScreenPrompt) -> tuple[list[str], int, list[str], list[Optio
     as it can be told (its longest line); per row, how it is drawn (REASON, BAR, PLAIN; PLAIN
     for every row when the raw capture is not at hand); and per row the terminal column its
     text starts at (None without the raw capture). A leading `Tip:` row is dropped only when it
-    is not drawn with the command's bar; a barred one is command. A `Tip:` row anywhere else is
-    just a row."""
+    is not drawn with the command's bar, starts no deeper than the title row and has a blank
+    row right after it (a real tip sits at the title's column with a blank row below, command
+    text deeper); any other is command, and so is one whose column is unknown (no raw capture). A `Tip:` row anywhere else is just a
+    row."""
     if prompt.raw:
         lines = [_clean(re.sub(r"^\s*│\s?", "", l).rstrip()) for l in prompt.raw]
         title = next((i for i, l in enumerate(lines) if l.strip()), 0)
@@ -638,7 +640,11 @@ def _region(prompt: ScreenPrompt) -> tuple[list[str], int, list[str], list[Optio
     rows = [lines[i] if edge[i] == BAR else lines[i].strip() for i in range(t + 1, q)]
     flags = edge[t + 1:q]
     cols = starts[t + 1:q]
-    while rows and (not rows[0] or (flags[0] != BAR and rows[0].lower().startswith("tip:"))):
+    title_col = starts[t]
+    while rows and (not rows[0] or (flags[0] != BAR and rows[0].lower().startswith("tip:")
+                                    and cols[0] is not None and title_col is not None
+                                    and cols[0] <= title_col
+                                    and len(rows) > 1 and not rows[1])):
         rows.pop(0)
         flags.pop(0)
         cols.pop(0)

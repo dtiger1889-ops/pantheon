@@ -389,6 +389,24 @@ def test_a_real_zero_token_count_stays_zero():
     assert s["tokens"] == 0 and "0k tok" in limits.batch_text(s)
 
 
+def test_a_mark_written_with_no_tokens_shows_the_dash_end_to_end(tmp_path):
+    cfg = _cfg(tmp_path)
+    limits.mark(cfg, "start", session_id="", now="2026-09-03T19:50:00Z")
+    row = limits.mark(cfg, "after", repo="a", session_id="", now="2026-09-03T19:53:00Z")
+    assert row["tokens"] is None
+    s = limits.summarize(limits.read_rows(cfg))
+    assert s["tokens"] is None
+    assert "— tok" in limits.batch_text(s) and "0k tok" not in limits.batch_text(s)
+
+
+def test_a_mark_written_with_zero_tokens_still_shows_0k(tmp_path):
+    cfg = _cfg(tmp_path)
+    limits.mark(cfg, "start", session_id="", now="2026-09-03T19:50:00Z")
+    row = limits.mark(cfg, "after", repo="a", tokens=0, session_id="", now="2026-09-03T19:53:00Z")
+    assert row["tokens"] == 0
+    assert "0k tok" in limits.batch_text(limits.summarize(limits.read_rows(cfg)))
+
+
 def test_missing_points_show_the_dash_not_a_question_mark():
     text = limits.batch_text({"rows": 1, "tokens": 5000})
     assert "?" not in text and "— pts 5h" in text and "— wk" in text

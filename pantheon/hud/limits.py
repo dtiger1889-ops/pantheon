@@ -80,7 +80,7 @@ def append_row(cfg, row: dict) -> None:
 
 def _row(**values) -> dict:
     row = {name: None for name in FIELDS}
-    row.update({"event": "", "provider": "claude", "repo": "", "tokens": 0, "duration_ms": 0, "note": ""})
+    row.update({"event": "", "provider": "claude", "repo": "", "tokens": None, "duration_ms": 0, "note": ""})
     row.update(values)
     if not row.get("utc"):
         row["utc"] = utcnow_iso()
@@ -153,7 +153,7 @@ def _capture_for(cfg, session_id: Optional[str]) -> tuple[dict, Optional[str], s
     return {}, None, "no statusline capture"
 
 
-def mark(cfg, event: str, repo: str = "", tokens: int = 0, duration_ms: int = 0, note: str = "",
+def mark(cfg, event: str, repo: str = "", tokens: Optional[int] = None, duration_ms: int = 0, note: str = "",
          session_id: Optional[str] = None, provider: str = "claude", now: Optional[str] = None,
          write: bool = True, batch: bool = False, size: Optional[str] = None) -> dict:
     """Append one `start` / `before` / `after` row from the live numbers and return it.
@@ -177,7 +177,7 @@ def mark(cfg, event: str, repo: str = "", tokens: int = 0, duration_ms: int = 0,
             utc=now, event=event, provider="codex", repo=repo,
             five_hour=usage.five_hour_pct, five_hour_resets_at=usage.five_hour_resets_at,
             seven_day=usage.seven_day_pct, seven_day_resets_at=usage.seven_day_resets_at,
-            statusline_written_at=usage.reported_at, tokens=int(tokens or 0),
+            statusline_written_at=usage.reported_at, tokens=None if tokens is None else int(tokens),
             duration_ms=int(duration_ms or 0),
         )
         if usage.source == "unknown":
@@ -195,7 +195,7 @@ def mark(cfg, event: str, repo: str = "", tokens: int = 0, duration_ms: int = 0,
             seven_day_resets_at=sources._iso(_num(sources._dig(rl, "seven_day", "resets_at"))),
             statusline_written_at=written, model=sources._dig(data, "model", "id"),
             session_cost_usd=(round(cost, 2) if cost is not None else None),
-            tokens=int(tokens or 0), duration_ms=int(duration_ms or 0),
+            tokens=None if tokens is None else int(tokens), duration_ms=int(duration_ms or 0),
         )
         if how != "own session":
             notes.append(how)
@@ -529,7 +529,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="usage_mark")
     parser.add_argument("event", choices=(*MARK_EVENTS, "summary", "refit"))
     parser.add_argument("--repo", default="")
-    parser.add_argument("--tokens", type=int, default=0)
+    parser.add_argument("--tokens", type=int, default=None)
     parser.add_argument("--duration-ms", type=int, default=0)
     parser.add_argument("--note", default="")
     parser.add_argument("--provider", choices=("claude", "codex"), default="claude")

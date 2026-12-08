@@ -179,11 +179,14 @@ def test_a_colour_override_saved_by_settings_is_applied_on_startup(tmp_path):
     assert app.current_theme.background.lower() == theme.make_light_theme().background.lower()
 
 
-def test_an_unknown_override_token_does_not_crash_startup(tmp_path):
+def test_an_unknown_override_token_leaves_exactly_the_preset(tmp_path):
     app = _started_app(tmp_path, '[theme]\npreset = "light"\n[theme.overrides]\nnot_a_token = "#123456"\n')
     assert app.theme == "light"
+
+
+def test_an_unparseable_override_colour_leaves_exactly_the_preset(tmp_path):
     app = _started_app(tmp_path, '[theme]\npreset = "light"\n[theme.overrides]\nchrome = "nonsense"\n')
-    assert app.theme in ("light", "pantheon-custom")
+    assert app.theme == "light"
 
 
 def test_light_theme_is_not_dark():
