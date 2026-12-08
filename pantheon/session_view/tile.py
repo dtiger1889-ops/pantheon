@@ -163,8 +163,10 @@ class SessionTile(Widget):
         expanded: bool = False,
         id: Optional[str] = None,
         classes: Optional[str] = None,
+        glyph_mode: str = "unicode",
     ) -> None:
         super().__init__(id=id, classes=classes)
+        self._glyph_mode = glyph_mode
         self.entry = entry
         self.conversation = conversation
         self._view: Optional[ConversationView] = None
@@ -185,7 +187,7 @@ class SessionTile(Widget):
             yield Static("", markup=False, id="tile-latest")
         # Expanded: the full transcript.
         self._view = ConversationView(self.conversation, expanded=bool(self.expanded),
-                                      id="tile-conv")
+                                      id="tile-conv", glyph_mode=self._glyph_mode)
         yield self._view
         if self.entry.can_type:
             yield Input(placeholder=INPUT_PLACEHOLDER, id="tile-input")
@@ -275,7 +277,7 @@ class SessionTile(Widget):
             return
         colour = theme_mod.TOKENS.get(summary_mod.status_token(self.entry), theme_mod.TOKENS["dim"])
         dim = theme_mod.TOKENS["dim"]
-        detail = summary_mod.activity_detail(self.conversation)
+        detail = summary_mod.activity_detail(self.conversation, self._glyph_mode)
         line = Text()
         line.append("● ", style=colour)
         word_shown = False

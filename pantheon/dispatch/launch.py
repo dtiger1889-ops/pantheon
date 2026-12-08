@@ -23,8 +23,12 @@ class Refusal:
 
 
 def guard(row: Optional[TaskRow], cfg, agent_rows: Iterable[AgentState], provider_name: str,
-          providers_available: Iterable[str], confirmed: bool = False) -> Optional[Refusal]:
-    """None when dispatch may go ahead; otherwise why not, in a sentence for the footer."""
+          providers_available: Iterable[str], confirmed: bool = False,
+          in_flight: int = 0) -> Optional[Refusal]:
+    """None when dispatch may go ahead; otherwise why not, in a sentence for the footer.
+
+    `in_flight` is how many launches have started but whose agent is not yet in `agent_rows`;
+    they count against the limit so two quick presses cannot both pass it."""
     ok, reason = briefing_mod.is_ready(row, cfg)
     if not ok:
         return Refusal(reason)
@@ -32,7 +36,7 @@ def guard(row: Optional[TaskRow], cfg, agent_rows: Iterable[AgentState], provide
     if provider_name not in available:
         allowed = ", ".join(sorted(available)) or "none"
         return Refusal(f"'{provider_name}' is not switched on in pantheon.toml (available: {allowed})")
-    busy = sum(1 for r in agent_rows if r.status in BUSY)
+    busy = sum(1 for r in agent_rows if r.status in BUSY) + max(0, int(in_flight))
     limit = int(getattr(cfg, "max_agents", 4) or 4)
     if busy >= limit:
         return Refusal(f"{busy} agents are already working (limit {limit} in pantheon.toml); wait for one to finish")

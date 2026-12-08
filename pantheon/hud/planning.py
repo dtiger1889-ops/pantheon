@@ -301,10 +301,11 @@ def block_projection(current_pct: Optional[float], samples, resets_at,
 
 # --------------------------------------------------------------------------- words
 
-def pct_words(value: Optional[float]) -> str:
-    """`34%`, `<1%`, `100%` (anything past 100 is shown as 100: the bar stops there), `?`."""
+def pct_words(value: Optional[float], dash: str = "—") -> str:
+    """`34%`, `<1%`, `100%` (anything past 100 is shown as 100: the bar stops there), or the
+    dash for a missing reading (R13.1)."""
     if value is None:
-        return "?"
+        return dash
     v = float(value)
     if v >= 100.0:
         return "100%"

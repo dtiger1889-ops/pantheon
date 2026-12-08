@@ -1,6 +1,7 @@
 """Dispatch: the briefing, the gate, the launch record, and the `dispatched` marks."""
 from __future__ import annotations
 
+import dataclasses
 import json
 
 from pantheon import config as config_mod
@@ -82,6 +83,13 @@ def test_guard_counts_only_busy_agents_against_the_limit(tmp_path):
     refusal = launch.guard(row_for(), cfg, _busy(4), "claude", ["claude"])
     assert refusal is not None and "4 agents are already working (limit 4" in refusal.reason
     assert refusal.needs_confirm is False
+
+
+def test_guard_counts_launches_still_in_flight_against_the_limit(tmp_path):
+    cfg = dataclasses.replace(cfg_for(tmp_path), max_agents=1)
+    assert launch.guard(row_for(), cfg, [], "claude", ["claude"], in_flight=0) is None
+    refusal = launch.guard(row_for(), cfg, [], "claude", ["claude"], in_flight=1)
+    assert refusal is not None and "limit 1" in refusal.reason
 
 
 def test_guard_asks_before_working_a_row_that_is_not_on_the_agents_plate(tmp_path):

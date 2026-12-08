@@ -24,6 +24,14 @@ from .. import glyphs
 
 WARN = glyphs.UNICODE["attention"]
 
+
+def for_mode(chip: str, mode: str = "unicode") -> str:
+    """The chip as it is drawn in `mode`: the leading warning mark becomes the mode's own
+    `attention` glyph (`!` in ASCII mode), the way every other glyph goes through `glyphs.table`."""
+    if chip.startswith(WARN):
+        return glyphs.table(mode)["attention"] + chip[len(WARN):]
+    return chip
+
 # ------------------------------------------------------------------------------- small helpers
 
 

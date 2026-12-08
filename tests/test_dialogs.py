@@ -73,7 +73,7 @@ def test_a_folder_wider_than_the_pane_is_joined_back_together():
 
 
 def test_a_folder_wrapped_at_a_space_still_matches_its_own_folder():
-    """Audit 2026-11-18 finding 1: joining wrapped lines drops the space at the break."""
+    """Joining wrapped lines drops the space at the break."""
     screen = ADD_DIR.replace(" C:\\msys64\\tmp\\adddir_untrusted_probe",
                              " D:\\Data\\My\n Files\\agent\\memory")
     d = dialogs.detect(screen)

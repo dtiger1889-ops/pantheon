@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Optional
 
 from . import models as m
+from . import plain_words
 
 # A readable preview of the agent's latest message: it WRAPS in the tile (never one clipped line),
 # and is cut only so one enormous message cannot crowd every other tile off the screen.
@@ -36,7 +37,7 @@ def status_token(entry: m.SessionEntry) -> str:
     return "accent"
 
 
-def activity_detail(conv: Optional[m.Conversation]) -> str:
+def activity_detail(conv: Optional[m.Conversation], glyph_mode: str = "unicode") -> str:
     """What it's doing right now, read off the tail of the transcript: a running tool, thinking,
     or the most recent action. Empty when the newest item is a finished message -- that message
     is shown on its own below, so repeating it here would be noise."""
@@ -44,7 +45,7 @@ def activity_detail(conv: Optional[m.Conversation]) -> str:
         return ""
     last = conv.items[-1]
     if last.kind == m.TOOL and last.tool is not None:
-        chip = last.tool.summary or last.tool.name or "a tool"
+        chip = plain_words.for_mode(last.tool.summary or last.tool.name or "a tool", glyph_mode)
         # A plain-sentence chip (`Reading x.py`, `▲ Deleting 'build'`) already says it is under way.
         first = chip.split(" ", 1)[0]
         says_itself = first.endswith("ing") or not first[:1].isalnum()

@@ -264,7 +264,7 @@ def test_codex_rate_limits_drops_a_window_whose_reset_has_passed(tmp_path):
 
 
 def test_both_windows_reset_keep_their_times_and_add_no_burn_samples(cfg, tmp_path):
-    """Audit 2026-11-18 findings 2-4: both reset windows keep their reset times; the inferred
+    """Both reset windows keep their reset times; the inferred
     0% never enters the burn history and never makes the old reading look new."""
     _codex_home(tmp_path, "codex_session_with_limits.jsonl")   # its windows reset in 2026-09
     first = sources.collect(cfg, slow=False)
@@ -278,7 +278,7 @@ def test_both_windows_reset_keep_their_times_and_add_no_burn_samples(cfg, tmp_pa
 
 
 def test_old_window_burn_does_not_survive_its_reset(cfg, tmp_path, monkeypatch):
-    """Audit rerun finding 2: rising samples from the window that already reset must not show
+    """Rising samples from the window that already reset must not show
     as the fresh window's burn."""
     _codex_home(tmp_path, "codex_session_with_limits.jsonl")
     monkeypatch.setattr(sources.calc, "burn_pct_per_hour", lambda *a, **k: 60.0)

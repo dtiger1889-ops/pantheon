@@ -25,11 +25,11 @@ MAX_CHARS = 50
 STALE_AFTER_SECONDS = 300
 
 
-def _pct(value) -> str:
+def _pct(value, mode: str = "unicode") -> str:
     try:
         return f"{float(value):.0f}%"
     except (TypeError, ValueError):
-        return "?"
+        return glyphs.table(mode)["dash"]   # missing is a dash, never "?" or 0 (R13.1)
 
 
 def _money(value) -> str:
@@ -69,11 +69,11 @@ def render(picture: dict, mode: str = "unicode", now=None, clock: str = "24h") -
     tail = f" {age}" if age else ""
     parts = []
     if five is not None:
-        parts.append(f"C 5h {_pct(five)}{tail}")
+        parts.append(f"C 5h {_pct(five, mode)}{tail}")
         if week is not None:
-            parts.append(f"wk {_pct(week)}")
+            parts.append(f"wk {_pct(week, mode)}")
     elif week is not None:
-        parts.append(f"C wk {_pct(week)}{tail}")
+        parts.append(f"C wk {_pct(week, mode)}{tail}")
     else:
         parts.append("C no reading")
     if codex.get("cost_today_usd") is not None:

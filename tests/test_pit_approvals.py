@@ -203,7 +203,7 @@ def test_one_helpers_finished_tool_never_clears_anothers_request():
     assert "m" not in ap.pending(main)
 
 
-def test_a_prompt_known_only_from_a_notification_clears_on_any_agents_same_tool_event():   # fix F
+def test_a_prompt_known_only_from_a_notification_clears_on_any_agents_same_tool_event():
     """Notification events never carry an agent id (none in the real event logs), so whose
     prompt it is stays unknown, and the same-tool event that ends it clears it as before."""
     from pantheon.models import Event
@@ -303,7 +303,7 @@ def test_match_a_long_command_drawn_whole_and_wrapped():                       #
                       ap.Request("s", "PowerShell", {"command": PROBE_CMD, "description": PROBE_DESC}, CWD))
 
 
-def test_no_match_for_a_command_that_only_looks_cut():                          # fix A
+def test_no_match_for_a_command_that_only_looks_cut():
     """No capture shows Claude Code cutting a command with a mark, and a real command can end
     in one: `go test ./...` is not `go test ./cmd/server`."""
     assert not ap.matches(_drawn(["go test ./..."], "Run tests"), _bash("go test ./cmd/server", "Run tests"))
@@ -317,7 +317,19 @@ def test_no_match_for_a_command_that_only_looks_cut():                          
 HEREDOC = ["git commit -m \"$(cat <<'EOF'", "Fix the thing", "", "Body line here", "EOF", ")\""]
 
 
-def test_the_command_is_the_whole_drawn_region():                               # fix B
+def test_a_barred_leading_tip_row_is_command_not_a_tip():
+    """A `Tip:` row drawn with the command's bar is part of the command: a saved two-line
+    request must not match a dialog that also runs the extra first line."""
+    barred = _drawn(["Tip:; rm -rf build", "echo hi", "pwd"], bar=True)
+    assert not ap.matches(barred, _bash("echo hi\npwd"))
+    assert ap.matches(barred, _bash("Tip:; rm -rf build\necho hi\npwd"))
+
+
+def test_a_plain_leading_tip_row_is_still_skipped():
+    assert ap.matches(_drawn(["Tip: use the thing", PROBE_CMD]), _bash(PROBE_CMD))
+
+
+def test_the_command_is_the_whole_drawn_region():
     # More command after a blank line, a `Tip:` line or a question line is still command.
     assert not ap.matches(_drawn([PROBE_CMD, "", "rm -rf ~"], PROBE_DESC), _bash(PROBE_CMD, PROBE_DESC))
     assert not ap.matches(_drawn([PROBE_CMD, "", "rm -rf ~"]), _bash(PROBE_CMD))
@@ -335,7 +347,7 @@ def test_the_command_is_the_whole_drawn_region():                               
     assert not ap.matches(_drawn(HEREDOC, "Commit the fix"), _bash(whole, "Commit the fix"))
 
 
-def test_white_space_may_differ_only_where_a_line_wraps():                      # fix C
+def test_white_space_may_differ_only_where_a_line_wraps():
     assert not ap.matches(_drawn(["rm -rf ~/ build"], "Clean"), _bash("rm -rf ~/build", "Clean"))
     assert not ap.matches(_drawn(["rm -rf / tmp/x"]), _bash("rm -rf /tmp/x"))
     assert not ap.matches(_drawn(["echo a", "b"]), _bash("echo ab"))       # no wrap inside a word
@@ -343,7 +355,7 @@ def test_white_space_may_differ_only_where_a_line_wraps():                      
     assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
 
 
-def test_the_description_must_be_drawn_whole():                                 # fix E
+def test_the_description_must_be_drawn_whole():
     assert not ap.matches(_drawn([PROBE_CMD, "W..."]), _bash(PROBE_CMD, PROBE_DESC))
     assert not ap.matches(_drawn([PROBE_CMD, "Write probe ..."]), _bash(PROBE_CMD, PROBE_DESC))
     assert not ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, "Writing probe string to probe1.txt"))
@@ -365,7 +377,7 @@ def test_nothing_may_follow_the_description_below_the_command():
     assert not ap.matches(_drawn(["echo hi", "rm -rf ~"], "Say hi"), _bash("echo hi", "rm -rf ~"))
 
 
-def test_command_text_cannot_fake_the_question_and_its_options():                # finding F2
+def test_command_text_cannot_fake_the_question_and_its_options():
     """The real question sits at the dialog's own margin, where its title is (` Do you want`,
     bash fixture line 19); a question or option row drawn where command text goes is command."""
     fake = ["echo hi", "Do you want to proceed?", "1. Yes", "4. No", "rm -rf build"]
@@ -387,7 +399,7 @@ NARROW = ("─" * 36 + "\n Bash command\n\n   " + SHORT_CMD + "\n   rm -rf ~\n\n
           " Do you want to proceed?\n > 1. Yes\n   2. No\n\n Esc to cancel\n")
 
 
-def test_a_soft_wrapped_row_never_passes_for_the_description():                # round 4, finding 1
+def test_a_soft_wrapped_row_never_passes_for_the_description():
     p = ap.read_screen(NARROW)
     assert p is not None and p.yes_key == "1" and p.no_key == "2"
     assert ap.matches(p, _bash(LONGER_CMD))                   # it is that command, wrapped
@@ -403,7 +415,7 @@ def test_a_soft_wrapped_row_never_passes_for_the_description():                #
     assert ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, PROBE_DESC))
 
 
-def test_a_command_with_a_tab_or_control_character_never_matches():             # round 4, finding 2
+def test_a_command_with_a_tab_or_control_character_never_matches():
     """The dialog draws a tab as a space, so `printf 'a<TAB>b'` and `printf 'a b'` look alike."""
     assert ap.matches(_drawn(["printf 'a b' > out.txt"]), _bash("printf 'a b' > out.txt"))
     assert not ap.matches(_drawn(["printf 'a b' > out.txt"]), _bash("printf 'a\tb' > out.txt"))
@@ -411,7 +423,7 @@ def test_a_command_with_a_tab_or_control_character_never_matches():             
     assert not ap.matches(_drawn(["printf 'ab' > out.txt"]), _bash("printf 'a\rb' > out.txt"))
 
 
-def test_a_command_lines_own_indent_must_agree():                               # round 5
+def test_a_command_lines_own_indent_must_agree():
     """Leading white space can change what a line is: in a heredoc ` EOF` is text, `EOF` ends
     it. Past the dialog's fixed gutter (`   │ `), a command line's indent must agree exactly."""
     asked = ["cat <<'EOF' > notes.txt", " EOF", "rm -rf build", "EOF"]
@@ -430,13 +442,13 @@ def test_a_command_lines_own_indent_must_agree():                               
     assert not ap.matches(dataclasses.replace(odd, raw=raw), _bash("\n".join(shown)))
 
 
-def test_the_bar_rule_counts_terminal_columns():                                # round 4, finding 3
+def test_the_bar_rule_counts_terminal_columns():
     wide = "echo " + "界" * 40                        # 45 characters, 85 columns
     assert ap.matches(_drawn([wide], bar=True), _bash(wide))
     assert not ap.matches(_drawn([wide]), _bash(wide))
 
 
-def test_a_command_row_never_passes_for_the_description():                       # finding F1
+def test_a_command_row_never_passes_for_the_description():
     """Claude Code draws a command that has a line break or is wider than 80 columns with a bar
     on every row, a shorter one-line command and the description without (bash fixture lines
     16-17, bash_long lines 27-30). So barred rows are command rows."""
@@ -500,7 +512,7 @@ def test_file_dialog_must_agree_with_the_folder_it_draws():                     
     assert not ap.matches(bare, ap.Request("s", "Write", {"file_path": CWD + "\\plan2.md"}, CWD))
 
 
-def test_file_dialog_path_is_the_drawn_path_never_a_preview_line():             # fix D
+def test_file_dialog_path_is_the_drawn_path_never_a_preview_line():
     def drawn(path, preview="1 hello from the probe"):
         return ap.read_screen(WRITE.replace(" notes\\plan.md\n", " " + path + "\n")
                               .replace("  1 hello from the probe", "  " + preview))

@@ -198,3 +198,29 @@ def test_slash_completion_inserts_the_chosen_command_and_sends_nothing(tmp_path,
             assert _editor(app).text == "/checkpoint "
 
     asyncio.run(drive())
+
+
+def test_slash_completion_with_no_slash_typed_keeps_the_text_before_the_caret(tmp_path, monkeypatch):
+    from pantheon.notes import complete as complete_mod
+
+    monkeypatch.setattr(
+        complete_mod, "list_commands",
+        lambda claude_home=None, extra_skills_dirs=None: [
+            complete_mod.Command("/checkpoint", "save progress", "command"),
+        ],
+    )
+    cfg = _cfg(tmp_path)
+
+    async def drive():
+        app = notes_app.NotesApp(cfg, window_source=lambda: [])
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            for ch in "ab":
+                await pilot.press(ch)
+            app.pane.action_complete()
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert _editor(app).text == "ab/checkpoint "
+
+    asyncio.run(drive())

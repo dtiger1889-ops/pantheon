@@ -193,5 +193,5 @@ def test_words():
     proj = {"pct": 70.4, "low": 64.2, "high": 131.0, "readings": 3}
     assert P.projection_words(proj, "01:10") == "70% (64-100%) by 01:10 · 3 readings"
     assert P.projection_words(None, "01:10") is None
-    assert P.pct_words(None) == "?" and P.pct_words(0.2) == "<1%" and P.pct_words(0) == "0%"
+    assert P.pct_words(None) == "—" and P.pct_words(None, "-") == "-" and P.pct_words(0.2) == "<1%" and P.pct_words(0) == "0%"
     assert P.range_words(P.Estimate(0, 34.2, 28.0, 46.4)) == "34% (28-46%)"

@@ -45,6 +45,19 @@ def test_activity_detail_names_a_running_tool_then_thinking_then_nothing():
     assert s.activity_detail(None) == ""
 
 
+def test_the_warning_mark_on_a_chip_follows_the_glyph_mode():
+    from pantheon.session_view import plain_words
+    chip = "▲ Deleting 'build' and everything inside it"
+    conv = m.Conversation(session_id="s", path="p", items=(
+        m.Item(kind=m.TOOL, uuid="t", tool=m.ToolCall(id="1", name="Bash", summary=chip, result_text=None)),))
+    assert s.activity_detail(conv) == chip
+    ascii_line = s.activity_detail(conv, "ascii")
+    assert ascii_line == "! Deleting 'build' and everything inside it"
+    assert ascii_line.isascii()
+    assert plain_words.for_mode("Reading x.py", "ascii") == "Reading x.py"
+    assert plain_words.for_mode(chip, "unicode") == chip
+
+
 def test_latest_exchange_pairs_the_last_ask_with_the_reply():
     conv = m.Conversation(session_id="s", path="p", items=(
         m.Item(kind=m.USER, text="first"),

@@ -30,6 +30,7 @@ from textual.widget import Widget
 from textual.widgets import Collapsible, Markdown, Static
 
 from . import models as m
+from . import plain_words
 
 # How many items a tile draws. A compact tile in the grid shows the tail of the conversation --
 # enough to see what the agent is doing now; the expanded tile shows a real backlog. Older items
@@ -48,10 +49,10 @@ def _one_line(text: str, width: int = m.CHIP_CHARS) -> str:
     return flat[: width - 1] + "…" if len(flat) > width else flat
 
 
-def _tool_title(tool: m.ToolCall) -> str:
+def _tool_title(tool: m.ToolCall, glyph_mode: str = "unicode") -> str:
     """The chip line. An errored call says the word `error` as well as taking the error colour
    ."""
-    summary = _one_line(tool.summary or tool.name or "tool")
+    summary = _one_line(plain_words.for_mode(tool.summary or tool.name or "tool", glyph_mode))
     if tool.is_error:
         return f"{summary}  — error"
     return summary
@@ -97,8 +98,10 @@ class ConversationView(VerticalScroll):
     """
 
     def __init__(self, conversation: Optional[m.Conversation] = None, expanded: bool = False,
-                 id: Optional[str] = None, classes: Optional[str] = None) -> None:
+                 id: Optional[str] = None, classes: Optional[str] = None,
+                 glyph_mode: str = "unicode") -> None:
         super().__init__(id=id, classes=classes)
+        self._glyph_mode = glyph_mode
         self._conv: Optional[m.Conversation] = conversation
         self._expanded = expanded
         # Extra items the reader asked for with PageUp / Home at the top of the view.
@@ -220,7 +223,7 @@ class ConversationView(VerticalScroll):
         if child is None:
             return
         if item.kind == m.TOOL and isinstance(child, Collapsible) and item.tool is not None:
-            child.title = _tool_title(item.tool)
+            child.title = _tool_title(item.tool, self._glyph_mode)
             child.set_class(item.tool.is_error, "cv-tool-error")
             try:
                 body = child.query_one("#tool-result", Static)
@@ -272,7 +275,7 @@ class ConversationView(VerticalScroll):
         return Collapsible(
             Static(tool.input_text or "", markup=False, id="tool-input", classes="cv-body"),
             Static(result, markup=False, id="tool-result", classes="cv-body"),
-            title=_tool_title(tool), collapsed=True, classes=classes,
+            title=_tool_title(tool, self._glyph_mode), collapsed=True, classes=classes,
         )
 
 

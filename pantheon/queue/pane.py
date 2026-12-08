@@ -1296,7 +1296,8 @@ class QueuePane(KeepAlive, Widget):
         if row is not None and row.id in self._starting:
             return self._say("that task is already starting; give it a moment")
         refusal = launch_mod.guard(row, self.cfg, self.agent_rows(), provider_name,
-                                   self.providers.keys(), confirmed=confirmed)
+                                   self.providers.keys(), confirmed=confirmed,
+                                   in_flight=len(self._starting))
         if refusal is not None:
             if refusal.needs_confirm:
                 self.app.push_screen(

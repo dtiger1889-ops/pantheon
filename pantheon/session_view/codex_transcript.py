@@ -9,10 +9,13 @@ Record shapes below follow the spec: every line is
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from pathlib import Path
 from typing import Optional
 
 from . import _common
+from . import plain_words
 from .models import ASSISTANT, Conversation, Item, SYSTEM, THINKING, TOOL, ToolCall, USER
 
 _RANK_NONE = 0
@@ -40,7 +43,9 @@ def _codex_chip(name: str, input_) -> str:
     """The chip line for a Codex `custom_tool_call`. `input` may arrive as a dict or as a
     JSON-encoded string (Codex's own tool-call convention) -- both are accepted."""
     parsed = input_
+    raw = ""
     if isinstance(input_, str):
+        raw = input_
         try:
             parsed = json.loads(input_)
         except (json.JSONDecodeError, TypeError):
@@ -50,10 +55,35 @@ def _codex_chip(name: str, input_) -> str:
     if name == "exec":
         cmd = parsed.get("cmd") or parsed.get("command") or ""
         if isinstance(cmd, list):
-            cmd = " ".join(str(part) for part in cmd)
-        return _common.cap_chip(f"exec {cmd[:60]}".rstrip())
-    first_val = _common.first_string_value(parsed)
-    return _common.cap_chip(f"{name} {first_val}".rstrip())
+            cmd = shlex.join(str(part) for part in cmd)   # keeps `bash -lc 'cat x'` one wrapped command
+        return _common.cap_chip(plain_words.shell_sentence(str(cmd)))
+    if name == "apply_patch":
+        text = parsed.get("patch") or parsed.get("input") or raw
+        return _common.cap_chip(_patch_sentence(text if isinstance(text, str) else ""))
+    # Everything else (update_plan, MCP tools, unknown names) goes through the same table the
+    # Claude chips use; its plain-word names are Claude's, so a Codex name that matches none of
+    # them reads `Using <name> (...)`.
+    name = _TOOL_ALIASES.get(name, name)
+    return _common.cap_chip(plain_words.tool_sentence(name, parsed))
+
+
+# Codex tool names whose Claude twin already has a plain sentence.
+_TOOL_ALIASES = {"update_plan": "TodoWrite"}
+
+_PATCH_FILE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$", re.M)
+
+
+def _patch_sentence(patch: str) -> str:
+    """`Updating app.py` / `Writing new.md` / `Deleting old.txt` / `Updating 2 files`, read off
+    the patch's own `*** Update File:` headers."""
+    files = _PATCH_FILE.findall(patch or "")
+    if not files:
+        return "Updating files"
+    if len(files) > 1:
+        return f"Updating {len(files)} files"
+    action, path = files[0]
+    verb = {"Add": "Writing", "Update": "Updating", "Delete": "Deleting"}[action]
+    return f"{verb} {path.replace(chr(92), '/').rsplit('/', 1)[-1]}"
 
 
 def _pretty(input_) -> str:

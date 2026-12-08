@@ -175,3 +175,24 @@ def apply(app, cfg=None) -> None:
         # Unknown theme name: start on the default rather than crash or draw nothing.
         theme_name = "pantheon"
     app.theme = theme_name
+    _apply_overrides(app, theme_name, raw_theme)
+
+
+def _apply_overrides(app, preset: str, raw_theme) -> None:
+    """Layer `[theme.overrides]` on the active preset, the way the Settings screen previews it
+    (`pantheon-custom`). A token `palette` does not know is skipped; a value that cannot make a
+    theme leaves the plain preset in place. Startup never fails on a bad override."""
+    overrides = raw_theme.get("overrides") if isinstance(raw_theme, dict) else None
+    if not isinstance(overrides, dict) or not overrides:
+        return
+    try:
+        from .appearance import palette
+
+        known = {k: v for k, v in overrides.items() if k in palette.TOKEN_NAMES}
+        if not known:
+            return
+        tokens = palette.resolved_tokens(preset, known)
+        app.register_theme(palette.make_theme("pantheon-custom", tokens, dark=palette.PRESET_DARK.get(preset, True)))
+        app.theme = "pantheon-custom"
+    except Exception:
+        app.theme = preset

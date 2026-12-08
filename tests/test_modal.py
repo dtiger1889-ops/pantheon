@@ -103,8 +103,7 @@ async def test_confirm_no_is_focused_by_default_so_the_safe_answer_is_the_easy_h
         assert app.screen.query_one("#no", Button).has_focus
 
 
-# ---------------------------------------------------------------- Confirm: danger (copy review
-# "interaction issue 1" -- red is reserved for a confirm whose Yes is actually destructive)
+# ---------------------------------------------------------------- Confirm: danger (red is reserved for a confirm whose Yes is actually destructive)
 
 
 @drives_the_screen

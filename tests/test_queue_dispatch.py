@@ -166,7 +166,7 @@ async def test_a_row_on_the_users_queue_asks_first_and_n_leaves_it_alone(tmp_pat
         assert isinstance(app.screen, Confirm)
         question = str(app.screen.query_one("#question", Static).content)
         assert "not the Agent's plate" in question
-        # Not destructive (copy review "interaction issue 1"): Yes stays primary, not red.
+        # Not destructive: Yes stays primary, not red.
         assert app.screen.query_one("#yes", Button).variant == "primary"
         assert claude.calls == []
 

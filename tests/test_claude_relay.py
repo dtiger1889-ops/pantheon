@@ -66,7 +66,7 @@ def test_motion_split_anywhere_close_together_is_dropped(cut):
 
 @pytest.mark.parametrize("cut", [1, 2])
 def test_motion_split_after_escape_with_a_long_gap_still_types_nothing(cut):
-    # Audit 2026-11-18 finding 1: the Escape goes through alone, its report tail must not.
+    # The Escape goes through alone; the report tail after the gap must not.
     out, _ = feed_all(MOTION[:cut], MOTION[cut:], gap=0.1)
     assert out == MOTION[:cut]
 
@@ -78,7 +78,7 @@ def test_motion_split_after_the_mouse_prefix_waits_out_a_long_gap(cut):
 
 
 def test_a_held_mouse_prefix_is_released_when_nothing_follows():
-    # Audit finding 2: never held forever.
+    # A held prefix is never kept forever.
     f = relay.InputFilter()
     assert f.feed(b"\x1b[<35;10;5", 100.0) == b""
     assert f.deadline() == 100.0 + relay.HOLD_MOUSE_SECONDS
@@ -96,7 +96,7 @@ def test_split_click_is_rejoined_whole():
 
 
 def test_bare_escape_deadline_is_fixed_from_when_it_arrived():
-    # Audit finding 3: the deadline does not move while other input or output arrives.
+    # The deadline does not move while other input or output arrives.
     f = relay.InputFilter()
     assert f.feed(b"\x1b", 100.0) == b""
     assert f.deadline() == 100.0 + relay.HOLD_KEY_SECONDS
@@ -110,7 +110,7 @@ def test_other_escape_sequences_are_not_held():
 
 
 def test_pasted_text_is_left_alone_even_if_it_looks_like_motion():
-    # Audit finding 8.
+    # A paste passes through untouched, even when it contains mouse-motion bytes.
     paste = b"\x1b[200~log: " + MOTION + b" end\x1b[201~"
     assert feed_all(paste)[0] == paste
     out, f = feed_all(b"\x1b[200~a" + MOTION[:4], MOTION[4:] + b"\x1b[201~" + MOTION, gap=0.001)
@@ -119,7 +119,7 @@ def test_pasted_text_is_left_alone_even_if_it_looks_like_motion():
 
 @pytest.mark.parametrize("cut", range(1, len(b"\x1b[200~")))
 def test_paste_start_split_across_reads_still_protects_the_paste(cut):
-    # Re-audit finding 1.
+    # A paste-start marker cut in two reads still protects the paste.
     start = b"\x1b[200~"
     out, f = feed_all(start[:cut], start[cut:] + MOTION + b"\x1b[201~", gap=0.001)
     assert out == start + MOTION + b"\x1b[201~" and not f.in_paste
@@ -127,20 +127,20 @@ def test_paste_start_split_across_reads_still_protects_the_paste(cut):
 
 @pytest.mark.parametrize("cut", range(1, len(b"\x1b[201~")))
 def test_paste_end_split_across_reads_ends_the_paste(cut):
-    # Re-audit finding 2: motion after the paste is dropped again.
+    # A paste-end marker cut in two reads still ends the paste: motion after it is dropped again.
     end = b"\x1b[201~"
     out, f = feed_all(b"\x1b[200~x" + end[:cut], end[cut:] + MOTION, gap=0.001)
     assert out == b"\x1b[200~x" + end and not f.in_paste
 
 
 def test_orphan_tail_split_over_two_more_reads_is_dropped():
-    # Re-audit finding 3.
+    # A mouse report whose tail arrives over several more reads is still dropped.
     out, f = feed_all(b"\x1b", b"[<35;", b"10;5M", gap=0.1)
     assert out == b"\x1b" and f.held == b""
 
 
 def test_a_new_mouse_prefix_gets_its_own_hold_clock():
-    # Re-audit finding 5.
+    # Each new mouse prefix starts its own hold timer.
     f = relay.InputFilter()
     assert f.feed(b"\x1b[<35;", 100.0) == b""
     assert f.feed(b"10;5M\x1b[<", 100.9) == b""
@@ -155,7 +155,7 @@ def test_exit_code_follows_the_shell_convention():
 
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 def test_relay_ends_its_child_and_restores_the_tty_on_sigterm(tmp_path):
-    # Audit findings 4 and 5: no child left running, terminal back to cooked mode.
+    # No child is left running and the terminal goes back to cooked mode.
     import pty as _pty
     import termios
     pid_file = tmp_path / "child.pid"
@@ -186,7 +186,7 @@ def test_relay_ends_its_child_and_restores_the_tty_on_sigterm(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(tmp_path):
-    # Re-audit findings 6 and 7: the child ignores SIGHUP, so cleanup must reach SIGKILL even
+    # The child ignores SIGHUP, so cleanup must reach SIGKILL even
     # with a second TERM arriving while it waits.
     import pty as _pty
     pid_file = tmp_path / "child.pid"
@@ -221,7 +221,7 @@ def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(t
 
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
 def test_bad_log_path_does_not_break_the_relay(tmp_path):
-    # Audit finding 6.
+    # A log path that cannot be opened must not stop the relay.
     import pty as _pty
     env = dict(os.environ, CLAUDE_RELAY_LOG=str(tmp_path / "missing" / "log.txt"))
     pid, fd = _pty.fork()

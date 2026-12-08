@@ -160,8 +160,10 @@ class ConversationGrid(Widget):
         entries_source: Optional[Callable[[], list]] = None,
         id: Optional[str] = "grid",
         refresh_seconds: int = REFRESH_SECONDS,
+        glyph_mode: str = "unicode",
     ) -> None:
         super().__init__(id=id)
+        self._glyph_mode = glyph_mode
         # The deck hands in `lambda: self.rail.entries` -- the sidebar has already built the
         # `SessionEntry` list for this tick, and building it twice would mean scanning
         # `~/.claude/projects` twice on the drawing thread.
@@ -313,7 +315,7 @@ class ConversationGrid(Widget):
         if not entry.transcript_path:
             return NoTranscriptTile(entry)
         return SessionTile(entry, self._conversations.get(entry.session_id),
-                           expanded=self._expanded is not None)
+                           expanded=self._expanded is not None, glyph_mode=self._glyph_mode)
 
     def _show_empty(self) -> None:
         if self._empty is None or not self._empty.is_mounted:

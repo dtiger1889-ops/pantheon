@@ -87,8 +87,9 @@ Keys:  r  refresh now    ?  show or hide this help    q  close this window
 
 # --------------------------------------------------------------------------- formatting
 
-def _fmt_pct(value: Optional[float]) -> str:
-    return "?" if value is None else f"{value:.0f}%"
+def _fmt_pct(value: Optional[float], mode: str = "unicode") -> str:
+    """`34%`; a missing reading is the dash (`-` in ASCII mode), never `?` or `0%` (R13.1)."""
+    return glyphs.table(mode)["dash"] if value is None else f"{value:.0f}%"
 
 
 def _fmt_money(value: Optional[float]) -> str:
@@ -295,12 +296,12 @@ def _reset_parts(usage: dict, clock: str = "24h", countdown: Optional[str] = Non
     ]
 
 
-def _batch_text(usage: dict, dot: str) -> Optional[str]:
+def _batch_text(usage: dict, dot: str, dash: str = "—") -> Optional[str]:
     """The batch line for a provider's card, from the summary the collector folds into
     `usage["batch"]` (hud/limits.py). None when no batch has been started."""
     try:
         from . import limits
-        return limits.batch_text(usage.get("batch"), dot)
+        return limits.batch_text(usage.get("batch"), dot, dash)
     except Exception:
         return None
 
@@ -560,7 +561,7 @@ class ProviderCard(Vertical):
         # drop the countdown, then shorten the labels (`5h 22:22   wk Fri 19:46`), before any
         # reset time or other field goes.
         others = []
-        batch = _batch_text(usage, "·")
+        batch = _batch_text(usage, "·", "-" if self._ascii else "—")
         if batch and "batch" not in hide:
             # The work-the-plate batch: what this run has cost so far.
             others.append(("batch ", batch, "bold"))
@@ -845,7 +846,7 @@ def render_block(usage: dict, cfg, width: int = DEFAULT_WIDTH,
             f"{indent}memory {glyphs.bar(context, BAR_CELLS, glyph_mode, blocks)} "
             f"{_fmt_pct(context):>4}  {calc.context_band(context)}"
         )
-    batch = _batch_text(usage, g["dot"])
+    batch = _batch_text(usage, g["dot"], g["dash"])
     if batch:
         lines.append(f"{indent}batch {batch}")
     source = usage.get("source")
@@ -876,8 +877,8 @@ def render_block_narrow(usage: dict, cfg, width: int) -> str:
     name = PROVIDER_NAMES.get(usage.get("provider", ""), (usage.get("provider") or "?").title())
 
     five, week = usage.get("five_hour_pct"), usage.get("seven_day_pct")
-    five_text = _paint(_fmt_pct(five), theme.tier_for_percent(five))
-    week_text = _paint(_fmt_pct(week), theme.tier_for_percent(week))
+    five_text = _paint(_fmt_pct(five, glyph_mode), theme.tier_for_percent(five))
+    week_text = _paint(_fmt_pct(week, glyph_mode), theme.tier_for_percent(week))
 
     burn = usage.get("burn_pct_per_hour")
     burn_cost = usage.get("burn_cost_per_hour")

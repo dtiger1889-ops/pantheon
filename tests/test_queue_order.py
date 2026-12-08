@@ -2,6 +2,7 @@
 asked about; a second press cannot start a second worker for the same task."""
 from __future__ import annotations
 
+import dataclasses
 import threading
 
 from pantheon.dispatch import launch as launch_mod
@@ -116,4 +117,36 @@ async def test_a_second_press_while_the_first_is_starting_starts_nothing(tmp_pat
         await pilot.pause()
         assert len(seen) == 1
         # Once finished the task may be started again (the guard, not the in-flight set, decides).
+        assert app.pane._starting == set()
+
+
+@drives_the_screen
+async def test_a_launch_in_flight_counts_toward_the_max_agents_limit(tmp_path, monkeypatch):
+    """Two quick presses on different tasks: the first agent is not yet counted as running, but
+    the second press must still be refused; once the first launch ends its slot is free."""
+    cfg = dataclasses.replace(_cfg(tmp_path), max_agents=1)
+    claude = StandIn("claude")
+    app = _app(tmp_path, monkeypatch, cfg=cfg, providers={"claude": claude})
+    gate = threading.Event()
+    seen: list[str] = []
+
+    def slow_dispatch(row, cfg_, provider, interactive=None, briefing_text=None):
+        seen.append(row.id)
+        gate.wait(10)
+        return LaunchResult(ok=True, where="tmux", message="started it")
+
+    monkeypatch.setattr(launch_mod, "dispatch", slow_dispatch)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _pick(pilot, "newcomer")
+        await pilot.press("w")
+        await pilot.pause()
+        await _pick(pilot, "enclosures")
+        await pilot.press("w")
+        await pilot.pause()
+        assert "limit 1" in app.pane.message
+        assert not isinstance(app.screen, Confirm)
+        gate.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(seen) == 1
         assert app.pane._starting == set()

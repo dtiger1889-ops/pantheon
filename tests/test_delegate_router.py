@@ -188,7 +188,7 @@ def test_build_fallback_command_omits_unset_flags():
 
 
 def test_worker_window_runs_claude_through_the_mouse_relay(monkeypatch, tmp_path):
-    # Audit 2026-11-18 finding 9: this window's command never loads ~/.bashrc's wrapper.
+    # This window's command never loads ~/.bashrc's wrapper.
     relay = tmp_path / "claude-relay"
     relay.write_text("")
     monkeypatch.setattr(delegate, "RELAY", relay)
@@ -203,7 +203,7 @@ def test_worker_window_runs_claude_through_the_mouse_relay(monkeypatch, tmp_path
     ("/d/work/bin/claude-relay", "/d/work/bin/claude-relay"),
 ])
 def test_relay_path_is_written_the_way_the_msys_side_reads_it(given, want):
-    # Re-audit finding 8: a native Windows caller builds the same line.
+    # A native Windows caller builds the same line.
     class P:
         def __str__(self):
             return given

@@ -291,6 +291,18 @@ def _overlapped(before: dict, after: dict, rows: Iterable[dict]) -> bool:
     return False
 
 
+def _tokens_or_none(after: dict) -> Optional[int]:
+    """The row's token count, or None when it carries none (a missing count is not a zero)."""
+    value = _num(after.get("tokens"))
+    return None if value is None else int(value)
+
+
+def _sum_known(values) -> Optional[int]:
+    """Sum of the counts that exist; None when none of them does."""
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
 def pair_stats(before: dict, after: dict, rows: Iterable[dict] = ()) -> dict:
     five, five_reset = _delta(before, after, "five_hour", "five_hour_resets_at")
     week, week_reset = _delta(before, after, "seven_day", "seven_day_resets_at")
@@ -301,7 +313,7 @@ def pair_stats(before: dict, after: dict, rows: Iterable[dict] = ()) -> dict:
         "overlapped": overlapped,
         "repo": after.get("repo") or before.get("repo") or "",
         "provider": _provider(after),
-        "tokens": int(_num(after.get("tokens")) or 0),
+        "tokens": _tokens_or_none(after),
         "duration_ms": int(_num(after.get("duration_ms")) or 0),
         "five_hour_points": five,
         "seven_day_points": week,
@@ -316,7 +328,7 @@ def _batch_after_stats(after: dict) -> dict:
         "batch": True,
         "repo": after.get("repo") or "",
         "provider": _provider(after),
-        "tokens": int(_num(after.get("tokens")) or 0),
+        "tokens": _tokens_or_none(after),
         "duration_ms": int(_num(after.get("duration_ms")) or 0),
         "five_hour_points": None,
         "seven_day_points": None,
@@ -346,8 +358,8 @@ def summarize(rows: Iterable[dict], provider: str = "claude") -> Optional[dict]:
         return None
     stats = [pair_stats(b, a, batch) for b, a in pairs] + [_batch_after_stats(a) for a in batched]
     reliable = [s for s in stats if s["five_hour_points"] is not None]
-    tokens = sum(s["tokens"] for s in stats)
-    reliable_tokens = sum(s["tokens"] for s in reliable)
+    tokens = _sum_known(s["tokens"] for s in stats)
+    reliable_tokens = _sum_known(s["tokens"] for s in reliable) or 0
     five_points = sum(s["five_hour_points"] for s in reliable) if reliable else None
     week_stats = [s for s in stats if s["seven_day_points"] is not None]
     week_points = sum(s["seven_day_points"] for s in week_stats) if week_stats else None
@@ -365,7 +377,7 @@ def summarize(rows: Iterable[dict], provider: str = "claude") -> Optional[dict]:
     if parallel and not pending:
         # Agents ran together: the only honest points are the bar's own movement from `start`
         # to the newest reading (the orchestrator's own turns are inside it, as in the benchmark).
-        five_points, week_points, reliable_tokens = bar_moved, week_moved, tokens
+        five_points, week_points, reliable_tokens = bar_moved, week_moved, tokens or 0
     return {
         "provider": provider,
         "since": start.get("utc"),
@@ -444,13 +456,13 @@ def refit(rows: Iterable[dict], provider: str = "claude", detail: bool = False) 
                 continue
         pairs, _ = _pairs(seg)
         serial += [pair_stats(b, a, seg) for b, a in pairs if _provider(a) == provider]
-    five = [s for s in serial if s["five_hour_points"] is not None and s["tokens"] > 0]
-    week = [s for s in serial if s["seven_day_points"] is not None and s["tokens"] > 0]
+    five = [s for s in serial if s["five_hour_points"] is not None and (s["tokens"] or 0) > 0]
+    week = [s for s in serial if s["seven_day_points"] is not None and (s["tokens"] or 0) > 0]
     five_tokens = sum(s["tokens"] for s in five)
     week_tokens = sum(s["tokens"] for s in week)
-    batch_tokens = sum(b["tokens"] for b in batches)
+    batch_tokens = sum(b["tokens"] or 0 for b in batches)
     week_batches = [b for b in batches if b.get("seven_day_points") is not None]
-    week_batch_tokens = sum(b["tokens"] for b in week_batches)
+    week_batch_tokens = sum(b["tokens"] or 0 for b in week_batches)
     out = {
         "provider": provider,
         "pairs": len(serial),
@@ -473,13 +485,13 @@ def refit(rows: Iterable[dict], provider: str = "claude", detail: bool = False) 
     return out
 
 
-def _fmt_points(value: Optional[float], unit: str) -> str:
+def _fmt_points(value: Optional[float], unit: str, dash: str = "—") -> str:
     if value is None:
-        return f"? {unit}"
+        return f"{dash} {unit}"
     return f"{value:+.0f} {unit}"
 
 
-def batch_text(summary: Optional[dict], dot: str = "·") -> Optional[str]:
+def batch_text(summary: Optional[dict], dot: str = "·", dash: str = "—") -> Optional[str]:
     """`3 rows · +4 pts 5h · +1 wk · 490k tok · 1.1 pts/100k` -- or `2 rows (1 running) …`.
     None when there is no batch. Word order is the order the user reads it: how much of the 5-hour
     window the batch has cost is the number that matters."""
@@ -488,12 +500,12 @@ def batch_text(summary: Optional[dict], dot: str = "·") -> Optional[str]:
     rows = summary.get("rows") or 0
     running = summary.get("running") or 0
     head = f"{rows} row{'s' if rows != 1 else ''}" + (f" ({running} running)" if running else "")
-    tokens = summary.get("tokens") or 0
+    tokens = summary.get("tokens")      # None = no count; a real 0 stays "0k tok"
     parts = [
         head,
-        _fmt_points(summary.get("five_hour_points"), "pts 5h"),
-        _fmt_points(summary.get("seven_day_points"), "wk"),
-        f"{tokens / 1000:.0f}k tok",
+        _fmt_points(summary.get("five_hour_points"), "pts 5h", dash),
+        _fmt_points(summary.get("seven_day_points"), "wk", dash),
+        f"{dash} tok" if tokens is None else f"{tokens / 1000:.0f}k tok",
     ]
     rate = summary.get("points_per_100k")
     if rate is not None:

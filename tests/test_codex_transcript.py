@@ -88,7 +88,7 @@ def test_exec_tool_call_resolved_and_pending_one_left():
     assert exec_item.tool.done
     assert not exec_item.tool.is_error
     assert "wrote 42 bytes" in exec_item.tool.result_text
-    assert exec_item.tool.summary.startswith("exec ")
+    assert not exec_item.tool.summary.startswith("exec ")
     assert len(exec_item.tool.summary) <= 72
 
     patch_item = next(it for it in tools if it.tool.name == "apply_patch")
@@ -238,6 +238,46 @@ def test_find_rollout_respects_not_before(tmp_path):
 
     found = codex_transcript.find_rollout("C:/x/proj", "2026-09-06T09:00:00Z", codex_home=codex_home)
     assert found is None
+
+
+WARN = "▲"  # glyphs.UNICODE["attention"]
+
+
+@pytest.mark.parametrize("name,input_,expected", [
+    # shell calls read as the same plain sentences the Claude chips use
+    ("exec", {"cmd": "cd app && npm test"}, "Running the tests (npm)"),
+    ("exec", {"cmd": "git add a.py && git commit -m x && git push"}, "Saving the work to git (+2 more steps)"),
+    ("exec", {"command": ["bash", "-lc", "cat NOTES.md"]}, "Reading NOTES.md"),
+    ("exec", '{"cmd": "ls -la docs"}', "Listing files in docs"),
+    ("exec", {"cmd": "rm -rf build"}, f"{WARN} Deleting 'build' and everything inside it"),
+    ("exec", {"cmd": "git reset --hard"}, f"{WARN} Throwing away every unsaved edit in the project"),
+    ("exec", {}, "Running an empty command"),
+    # patches name the file they touch
+    ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: src/app.py\n@@\n-a\n+b\n*** End Patch"},
+     "Updating app.py"),
+    ("apply_patch", "*** Begin Patch\n*** Add File: notes/new.md\n+hi\n*** End Patch", "Writing new.md"),
+    ("apply_patch", "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch", "Deleting old.txt"),
+    ("apply_patch", "*** Begin Patch\n*** Update File: a.py\n*** Update File: b.py\n*** End Patch",
+     "Updating 2 files"),
+    ("apply_patch", {"patch": "diff --git a b"}, "Updating files"),
+    # a tool the plain-word table knows by name gets its sentence; an unknown one is named plainly
+    ("update_plan", {"plan": []}, "Updating its to-do list"),
+    ("some_new_tool", {"foo": "bar value"}, "Using some_new_tool (bar value)"),
+])
+def test_codex_chips_read_as_one_plain_sentence(name, input_, expected):
+    assert codex_transcript._codex_chip(name, input_) == expected
+
+
+def test_a_codex_chip_is_capped_like_the_claude_ones():
+    chip = codex_transcript._codex_chip("exec", {"cmd": "python " + "x" * 200 + ".py"})
+    assert len(chip) <= 72
+
+
+def test_the_fixture_chips_are_sentences_not_raw_commands():
+    conv = codex_transcript.load(FIXTURE)
+    tools = {it.tool.name: it.tool.summary for it in conv.items if it.kind == TOOL}
+    assert not tools["exec"].startswith("exec ")
+    assert tools["apply_patch"] == "Updating files"
 
 
 def test_find_rollout_no_match_returns_none(tmp_path):

@@ -154,7 +154,7 @@ def test_phone_line_says_why_claude_has_no_numbers(make_cfg):
     # The user's phone, 2026-09-02 17:00: `Claude 5h ???????? ? · wk ? · burn 9%/h · no live
     # session yet` while the agents panel showed a Claude session working on the desktop. The
     # Desktop app writes no statusline, so the line now names what would fill it in, the bar
-    # of question marks is gone (copy review row 30), and it fits the 65-column phone.
+    # of question marks is gone, and it fits the 65-column phone.
     cfg = make_cfg()
     picture = _picture()
     picture["claude"].update({
@@ -469,7 +469,7 @@ def test_hide_resets_drops_both_reset_times():
 
 
 def test_narrow_card_keeps_both_resets_by_shortening_them():
-    """Audit 2026-11-18 finding 1: a 90-column budget window leaves a card 38 columns."""
+    """A 90-column budget window leaves a card 38 columns wide."""
     usage = dict(_picture()["claude"])
     now = datetime.now(timezone.utc)
     usage["five_hour_resets_at"] = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -479,7 +479,7 @@ def test_narrow_card_keeps_both_resets_by_shortening_them():
     for width in (38, 30):
         line = card._foot2(width).plain
         assert "5h " in line and "wk " in line, (width, line)
-    # Both windows already reset (audit rerun finding 1): still both, at 38 columns.
+    # Both windows already reset: still both, at 38 columns.
     for key in ("five_hour_resets_at", "seven_day_resets_at"):
         usage.pop(key)
     usage["five_hour_last_reset_at"] = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -489,7 +489,7 @@ def test_narrow_card_keeps_both_resets_by_shortening_them():
 
 
 def test_countdown_drops_before_memory_does():
-    """Audit 2026-11-18 finding 5."""
+    """The countdown is dropped before the memory field is."""
     usage = dict(_picture()["claude"])
     now = datetime.now(timezone.utc)
     usage["five_hour_resets_at"] = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -695,3 +695,15 @@ def test_help_overlay_toggles_and_quit_works(make_cfg):
         return message
 
     assert "usage" in asyncio.run(_go())
+
+
+def test_a_missing_percent_is_a_dash_not_a_question_mark_or_zero():
+    assert hud_app._fmt_pct(None) == "—"
+    assert hud_app._fmt_pct(None, "ascii") == "-"
+    assert hud_app._fmt_pct(0) == "0%"
+
+
+def test_status_line_missing_percent_is_a_dash():
+    from pantheon.hud import line
+    assert line._pct(None) == "—" and line._pct(None, "ascii") == "-"
+    assert line._pct("n/a") == "—" and line._pct(0) == "0%"

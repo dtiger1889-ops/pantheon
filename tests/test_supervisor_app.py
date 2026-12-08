@@ -384,7 +384,7 @@ def test_kill_opens_a_confirm_modal_and_y_closes_the_window(tmp_path, monkeypatc
             seen["screens_open"] = len(app.screen_stack)
             seen["is_confirm"] = isinstance(app.screen, Confirm)
             seen["question"] = str(app.screen.query_one("#question", Static).content)
-            # kill is destructive (copy review "interaction issue 1"): Yes is the red error variant.
+            # kill is destructive: Yes is the red error variant.
             seen["yes_variant"] = app.screen.query_one("#yes", Button).variant
             await pilot.press("y")
             await pilot.pause()
@@ -495,8 +495,8 @@ def test_toolbar_shows_the_full_button_row_for_a_blocked_agent_at_desk_width(tmp
 
 
 def test_toolbar_collapses_to_one_button_on_the_phone(tmp_path):
-    """P width only: the desk-first review (findings 3, 14) found the button
-    row collapsing at 120 columns just because a panel happened to be under that -- the bar now
+    """P width only: the button
+    row used to collapse at 120 columns just because a panel happened to be under that -- the bar now
     decides purely from its own width, and 65 columns (the phone) is still below the toolbar's
     own collapse threshold."""
     app = SupervisorApp(cfg=make_config(tmp_path), window_source=lambda: [PANTHEON_WINDOW])
@@ -516,7 +516,7 @@ def test_toolbar_collapses_to_one_button_on_the_phone(tmp_path):
 
 def test_toolbar_shows_real_buttons_not_collapsed_at_80_columns(tmp_path):
     """The N tier (80-87) used to collapse to `Actions… (Enter)` just because the panel was under
-    the deck's old `WIDE_AT = 120` -- the whole point of finding 3. It must not any more."""
+    the deck's old `WIDE_AT = 120` -- the point of the fix. It must not any more."""
     app = SupervisorApp(cfg=make_config(tmp_path), window_source=lambda: [PANTHEON_WINDOW])
 
     async def drive():

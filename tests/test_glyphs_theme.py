@@ -161,6 +161,31 @@ def test_an_unknown_saved_preset_falls_back_to_appearance_theme_then_pantheon(tm
     assert _started_on(tmp_path, '[theme]\npreset = "nope"\n') == "pantheon"
 
 
+def _started_app(tmp_path, toml_text):
+    from textual.app import App
+
+    path = tmp_path / "pantheon.toml"
+    path.write_text(toml_text, encoding="utf-8")
+    app = App()
+    theme.apply(app, config_mod.load(path))
+    return app
+
+
+def test_a_colour_override_saved_by_settings_is_applied_on_startup(tmp_path):
+    app = _started_app(tmp_path, '[theme]\npreset = "light"\n[theme.overrides]\nchrome = "#123456"\n')
+    assert app.theme == "pantheon-custom"
+    assert app.current_theme.primary.lower() == "#123456"
+    assert app.current_theme.dark is False             # still the light preset underneath
+    assert app.current_theme.background.lower() == theme.make_light_theme().background.lower()
+
+
+def test_an_unknown_override_token_does_not_crash_startup(tmp_path):
+    app = _started_app(tmp_path, '[theme]\npreset = "light"\n[theme.overrides]\nnot_a_token = "#123456"\n')
+    assert app.theme == "light"
+    app = _started_app(tmp_path, '[theme]\npreset = "light"\n[theme.overrides]\nchrome = "nonsense"\n')
+    assert app.theme in ("light", "pantheon-custom")
+
+
 def test_light_theme_is_not_dark():
     light = theme.make_light_theme()
     assert light.dark is False

@@ -371,3 +371,30 @@ def test_a_lone_bare_after_does_not_claim_it_ran_in_parallel():
     rows = [_mark("start", five=5, utc="T0"), _mark("after", "Apps", 8, tokens=100_000, utc="T1")]
     text = limits.batch_text(limits.summarize(rows))
     assert "ran in parallel" not in text and text.endswith("points are the batch total")
+
+
+def test_a_batch_with_no_token_count_shows_a_dash_not_zero_k():
+    rows = [{"event": "start", "five_hour": 1, "five_hour_resets_at": "R1", "utc": "T0"}]
+    rows += _pair("a", 1, 3, None)
+    s = limits.summarize(rows)
+    assert s["tokens"] is None and s["points_per_100k"] is None
+    assert "— tok" in limits.batch_text(s) and "0k tok" not in limits.batch_text(s)
+    assert "- tok" in limits.batch_text(s, dash="-")
+
+
+def test_a_real_zero_token_count_stays_zero():
+    rows = [{"event": "start", "five_hour": 1, "five_hour_resets_at": "R1", "utc": "T0"}]
+    rows += _pair("a", 1, 3, 0)
+    s = limits.summarize(rows)
+    assert s["tokens"] == 0 and "0k tok" in limits.batch_text(s)
+
+
+def test_missing_points_show_the_dash_not_a_question_mark():
+    text = limits.batch_text({"rows": 1, "tokens": 5000})
+    assert "?" not in text and "— pts 5h" in text and "— wk" in text
+
+
+def test_pooled_ratios_skip_rows_with_no_token_count():
+    rows = [{"event": "start", "five_hour": 1, "five_hour_resets_at": "R1", "utc": "T0"}]
+    rows += _pair("a", 1, 3, None)
+    assert limits.refit(rows)["five_hour_pairs"] == 0
