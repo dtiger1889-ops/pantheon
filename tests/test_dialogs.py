@@ -176,9 +176,25 @@ def test_keys_sent_before_claude_takes_input_are_retried_until_one_lands():
 
 def test_it_waits_for_a_still_screen_before_the_first_key():
     pane = FakePane()
-    _answer(pane)
-    # the fresh read, then at least STILL_SECONDS of identical reads, before the first key
-    assert pane.reads >= 1 + int(dialogs.STILL_SECONDS / dialogs.POLL)
+    clock = {"t": 0.0}
+    at_first_key = {}
+    real_press = pane.press
+
+    def press(target, key, tmux=None):
+        at_first_key.setdefault("reads", pane.reads)
+        at_first_key.setdefault("t", clock["t"])
+        return real_press(target, key, tmux=tmux)
+
+    def sleep(s):
+        clock["t"] += s
+
+    ok, why = dialogs.answer("t:1", dialogs.detect(pane.screen), True, sleep=sleep,
+                             capture=pane.capture, press=press, settle=0)
+    assert ok, why
+    # measured when the first key lands, not after answering is over: the fresh read, then
+    # at least STILL_SECONDS of identical reads
+    assert at_first_key["reads"] >= 1 + int(dialogs.STILL_SECONDS / dialogs.POLL)
+    assert at_first_key["t"] >= dialogs.STILL_SECONDS
 
 
 def test_a_cursor_that_never_moves_gives_up_without_enter():

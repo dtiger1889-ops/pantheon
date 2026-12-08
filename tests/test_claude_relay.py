@@ -205,7 +205,28 @@ def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(t
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    _, status = os.waitpid(pid, 0)
+    # Poll under a deadline: a relay stuck in cleanup must fail the test, not hang the run.
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
+            if time.monotonic() > deadline:
+                pytest.fail("relay did not finish cleanup after a second signal")
+            time.sleep(0.05)
+    except BaseException:
+        for p in (pid, child):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(fd)
+        raise
     assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
     for _ in range(60):
         try:
