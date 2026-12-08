@@ -194,50 +194,61 @@ def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(t
     pid, fd = _pty.fork()
     if pid == 0:
         os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
-    for _ in range(100):
-        if pid_file.exists() and pid_file.read_text().strip():
-            break
-        time.sleep(0.05)
-    child = int(pid_file.read_text())
-    os.kill(pid, signal.SIGTERM)
-    time.sleep(0.5)
+    # Whatever fails below (setup, a stuck cleanup, a wrong exit status, a surviving child),
+    # the finally kills and reaps the relay and its child and closes the pty: a failure
+    # reports, it never hangs the run or leaves an endless shell behind.
+    child = None
+    reaped = child_gone = False
     try:
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        child = int(pid_file.read_text())
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    # Poll under a deadline: a relay stuck in cleanup must fail the test, not hang the run.
-    try:
+        time.sleep(0.5)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        # Poll under a deadline: a relay stuck in cleanup must fail the test, not hang it.
         deadline = time.monotonic() + 15
         while True:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
+                reaped = True
                 break
             if time.monotonic() > deadline:
                 pytest.fail("relay did not finish cleanup after a second signal")
             time.sleep(0.05)
-    except BaseException:
-        for p in (pid, child):
+        assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
+        for _ in range(60):
             try:
-                os.kill(p, signal.SIGKILL)
+                os.kill(child, 0)
             except ProcessLookupError:
+                child_gone = True
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("relay left its child running")
+    finally:
+        if child is None:   # setup failed before the pid was read: try the file once more
+            try:
+                child = int(pid_file.read_text())
+            except (OSError, ValueError):
                 pass
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
+        for p, gone in ((pid, reaped), (child, child_gone)):
+            if p is not None and not gone:
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:   # gone already, or not ours: never mask the real failure
+                    pass
+        if not reaped:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
         os.close(fd)
-        raise
-    assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
-    for _ in range(60):
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        os.kill(child, signal.SIGKILL)
-        pytest.fail("relay left its child running")
-    os.close(fd)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="needs a pty")
