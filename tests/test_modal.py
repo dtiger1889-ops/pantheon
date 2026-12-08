@@ -278,6 +278,44 @@ async def test_text_prompt_is_the_phone_width_under_80_columns_and_stays_on_scre
         assert region.x + region.width <= app.size.width
 
 
+async def _complete_and_choose(text, cursor):
+    """Open a TextPrompt holding `text` with the caret at `cursor`, press Ctrl+Space's action, take
+    the first command offered, and return the text left in the box."""
+    from pantheon.notes import complete as complete_mod
+    from textual.widgets import TextArea
+
+    app = _Harness()
+    async with app.run_test(size=(100, 30)) as pilot:
+        prompt = TextPrompt("first message", text=text)
+        prompt._commands = [complete_mod.Command("/checkpoint", "save progress", "command")]
+        app.push_screen(prompt, lambda v: None)
+        await pilot.pause()
+        area = prompt.query_one("#prompt-text", TextArea)
+        area.move_cursor(cursor)
+        prompt.action_complete()
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        return area.text
+
+
+@drives_the_screen
+async def test_completing_with_no_slash_token_keeps_the_text_before_the_caret():
+    assert await _complete_and_choose("hello ", (0, 6)) == "hello /checkpoint "
+    assert await _complete_and_choose("hello", (0, 5)) == "hello/checkpoint "
+
+
+@drives_the_screen
+async def test_completing_at_column_0_of_an_empty_line_just_inserts_the_command():
+    assert await _complete_and_choose("", (0, 0)) == "/checkpoint "
+    assert await _complete_and_choose("first\n", (1, 0)) == "first\n/checkpoint "
+
+
+@drives_the_screen
+async def test_completing_a_typed_slash_token_still_replaces_it():
+    assert await _complete_and_choose("say /che", (0, 8)) == "say /checkpoint "
+
+
 @drives_the_screen
 async def test_text_prompt_widens_at_80_columns_and_up():
     app = _Harness()

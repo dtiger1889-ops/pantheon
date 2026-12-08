@@ -103,12 +103,17 @@ def _basis_line(beliefs: Beliefs, provider: str, lane: str, short: bool = False)
         cost = f"{who}, {lane}: not enough data (no measured rows)"
     elif rate.basis == P.SEEDED:
         cost = f"{who}, {lane}: calibration/README.md figure, seeded, not fitted"
+    elif rate.basis == P.CALIBRATION:
+        cost = (f"{who}, {lane}: {rate.mid:.1f} five-hour points per 100k tokens, "
+                f"{P.CALIBRATION} (calibration/README.md, too few live windows)")
     else:
         low, high, basis = P.ratio_range(rate.samples)
         span = "P10-P90" if basis == P.FITTED else "min-max, few samples"
         cost = (f"{who}, {lane}: {rate.mid:.1f} five-hour points per 100k tokens, "
                 f"{span} {low:.1f}-{high:.1f}, from {rate.count} {unit}")
-    if short and rate.mid is not None and rate.basis != P.SEEDED:
+    if short and rate.mid is not None and rate.basis == P.CALIBRATION:
+        cost = f"{rate.mid:.1f} pts/100k, calibration figure"
+    elif short and rate.mid is not None and rate.basis != P.SEEDED:
         low, high, _ = P.ratio_range(rate.samples)
         cost = f"{rate.mid:.1f} pts/100k ({low:.1f}-{high:.1f}) from {rate.count} {unit}"
     medium = beliefs.tokens.get((provider, "medium"))

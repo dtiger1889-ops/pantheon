@@ -128,6 +128,8 @@ def test_ensure_opens_the_window_once_then_learns_and_keeps_the_conversation_id(
     assert first["action"] == "started"
     # No --resume / --continue; model + effort from [assistant];
     # a NEW conversation gets the configured name.
+    # The rules file goes in at every start, with or without the shared memory folder.
+    assert len(provider.calls) == 1 and provider.calls[0].pop("append_system_prompt_file")
     assert provider.calls == [{"folder": ROOT, "window_name": "ASSISTANT", "start_model": "claude-opus-5-5",
                                "start_effort": "medium", "name": "Pantheon Assistant"}]
     pane = first["pane_id"]
@@ -232,6 +234,7 @@ def test_a_missing_window_comes_back_resuming_the_saved_conversation(tmp_path, m
     back = assistant_mod.ensure(cfg, provider=provider, sleep=no_sleep, learn_wait=0)
     assert back["action"] == "resumed"
     # A resume carries model + effort again but never a name: an existing conversation keeps its own.
+    assert provider.calls[-1].pop("append_system_prompt_file")
     assert provider.calls[-1] == {"folder": ROOT, "window_name": "ASSISTANT", "resume": "conv-1",
                                   "start_model": "claude-opus-5-5", "start_effort": "medium"}
     assert "same conversation" in back["message"]
@@ -575,6 +578,7 @@ def test_the_assistant_starts_with_the_shared_dispatch_memory(tmp_path, monkeypa
     assistant_mod.ensure(cfg, provider=provider, sleep=no_sleep, learn_wait=0)
     call = provider.calls[0]
     assert call["add_dirs"] == [str(memory)]
+    assert call["own_add_dirs"] == call["add_dirs"]   # its add-dir question is answered at launch
     prompt = Path(call["append_system_prompt_file"])
     assert prompt.parent == Path(cfg.state_dir)
     assert memory.as_posix() in prompt.read_text(encoding="utf-8")
@@ -609,7 +613,10 @@ def test_memory_off_means_no_shared_memory(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path, memory="off")
     provider = FakeProvider(fake)
     assistant_mod.ensure(cfg, provider=provider, sleep=no_sleep, learn_wait=0)
-    assert "add_dirs" not in provider.calls[0] and "append_system_prompt_file" not in provider.calls[0]
+    assert "add_dirs" not in provider.calls[0] and "auto_memory_dir" not in provider.calls[0]
+    # The rules still go in without memory, so a spoken turn is never without its refusals.
+    prompt = Path(provider.calls[0]["append_system_prompt_file"]).read_text(encoding="utf-8")
+    assert "refused by voice" in prompt and "Dispatch's long-term memory" not in prompt
 
 
 def test_memory_is_found_in_the_store_apps_redirected_folder_first(tmp_path, monkeypatch):

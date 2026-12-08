@@ -245,6 +245,28 @@ def release(cfg: config_mod.Config, tmux: Optional[str] = None) -> dict:
             "message": f"tmux would not move {staged.window_name} back to its own window"}
 
 
+def close_staged(cfg: config_mod.Config, tmux: Optional[str] = None, *,
+                 expected_pane_id: Optional[str] = None) -> dict:
+    """End the staged agent's own pane (`kill-pane`) and forget the record; the deck pane gets its
+    width back from tmux, as in `release`. Never touches window 0 itself: that window is the deck's.
+    `ok` is False when nothing is staged or tmux would not close the pane (the record stays).
+    With `expected_pane_id` (the pane the caller asked about), a record naming another pane is
+    refused: the agent beside the deck changed since the question, so nothing is closed."""
+    tmux = _tmux(cfg, tmux)
+    staged = _read(cfg)
+    if staged is None:
+        return {"ok": False, "action": "none", "message": "no agent is shown beside the deck"}
+    if expected_pane_id and staged.pane_id != expected_pane_id:
+        return {"ok": False, "action": "none",
+                "message": "the agent beside the deck changed; nothing was closed"}
+    cp = tmuxctl.run("kill-pane", "-t", staged.pane_id, tmux=tmux)
+    if not _ok(cp):
+        return {"ok": False, "action": "none", "message": f"tmux would not close {staged.window_name}"}
+    _clear(cfg)
+    return {"ok": True, "action": "closed", "pane_id": staged.pane_id, "window_name": staged.window_name,
+            "message": f"closed {staged.window_name}"}
+
+
 def release_all(cfg: config_mod.Config, tmux: Optional[str] = None) -> dict:
     """Clear window 0 of everything beside the deck, without ending any of it: the staged session
     goes back to its own window (`release`) and an open editor moves to its own `EDIT` window with

@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from ..config import Owner
 from ..models import TaskRow
 from .base import TabSpec
 from .checkpoint_threads import Thread, parse_open_threads
@@ -45,11 +46,18 @@ def _owner(row: TaskRow) -> str:
     return str(row.extra.get("owner", "unknown"))
 
 
-def _build_tabs() -> list[TabSpec]:
+def owner_of(cfg) -> Owner:
+    """The `[owner]` settings of `cfg`; the defaults for a stand-in config that has none."""
+    settings = getattr(cfg, "owner_settings", None)
+    return settings() if callable(settings) else Owner()
+
+
+def _build_tabs(owner: Owner = Owner()) -> list[TabSpec]:
     """The four tabs the spec settles on. Sorted by title so the list order is stable between reads."""
+    tag = owner.tag
     return [
         TabSpec(name="All", key="1", filter=lambda r: True, sort_key=lambda r: r.summary or ""),
-        TabSpec(name="Needs the user", key="2", filter=lambda r: _owner(r) == "the user",
+        TabSpec(name=f"Needs {owner.name}", key="2", filter=lambda r: _owner(r) == tag,
                 sort_key=lambda r: r.summary or ""),
         TabSpec(name="Agent", key="3", filter=lambda r: _owner(r) == "agent",
                 sort_key=lambda r: r.summary or ""),
@@ -72,7 +80,8 @@ class CheckpointSource:
         self.load_error = ""
         self._rows: list[TaskRow] = []
         self._parse_errors = 0
-        self._tabs = _build_tabs()
+        self.owner = owner_of(cfg)
+        self._tabs = _build_tabs(self.owner)
         self._last_mtime: Optional[float] = None
         self._read()
 
@@ -127,7 +136,7 @@ class CheckpointSource:
             self._parse_errors += 1
             return False
         try:
-            threads = parse_open_threads(text)
+            threads = parse_open_threads(text, self.owner.name)
         except Exception as exc:  # never fatal: keep the last good parse, count it, say why
             log.exception("could not parse Open threads in %s", self.path)
             self._parse_errors += 1

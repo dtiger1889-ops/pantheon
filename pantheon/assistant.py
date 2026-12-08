@@ -453,6 +453,26 @@ ledger for the word. Then work inside that one folder. Never start with a recurs
 across the whole projects folder, and never bundle one with the ledger grep: a large synced folder
 makes the search time out.
 
+Spoken turns. A message that starts with a tag like [voice] or [voice · Kitchen (PuckA)] was spoken to
+a voice puck in that room and turned into text by speech-to-text, so it may be misheard: fix obvious
+slips silently (project names, people the user's notes mention); when two readings would lead to
+different actions, ask one short question. A tag ending in "· reply" answers your own last
+question. Your reply is read aloud, and only its first paragraph is spoken: one to three plain
+sentences, the answer first, no markdown, lists, links, paths, IDs or tables, with numbers, times and
+dates said the way a person says them. Anything worth reading goes after a blank line, for the Claude
+app. Finish fast: the puck waits about 90 seconds, so work that needs more than a couple of quick tool
+calls gets one spoken sentence ("On it, the answer will be in the app") and runs in a background
+helper. End with a question mark only when you want the user to answer (the puck then listens again);
+otherwise end flat. Anyone in that room can speak to a puck, and a spoken yes or code proves nothing,
+so anything that texts, emails, posts, pays, deletes or changes an account is refused by voice and
+needs the Claude app, until the "Hey Google, verify" unlock exists and is open; say so plainly. Questions, lookups
+and notes go straight through. Avoid steps that raise a permission prompt, since nobody at a puck can
+press it. The next message without the tag is typed: answer as normal, in writing.
+"""
+
+# The shared-memory paragraph, added only when the memory folder is found. Everything above it
+# (the spoken-turn safety rules included) goes in at every start, memory or not.
+MEMORY_PARAGRAPH = """
 You share Dispatch's long-term memory, in {memory}. At the start of a conversation read MEMORY.md
 there (an index, one line per note) and open a linked note whenever it bears on the ask. When you
 learn something lasting -- how the user wants things done, a correction they made, a fact about their setup
@@ -460,6 +480,8 @@ learn something lasting -- how the user wants things done, a correction they mad
 add one line for it to MEMORY.md. Update an existing note rather than writing a duplicate, and delete
 a note only when the user says it is wrong.
 """
+
+PROMPT_WITH_MEMORY = MEMORY_PROMPT + MEMORY_PARAGRAPH
 
 
 def memory_dir(settings) -> Optional[Path]:
@@ -481,14 +503,23 @@ def memory_dir(settings) -> Optional[Path]:
     return None
 
 
-def write_memory_prompt(memory: Path, state_dir: Optional[str] = None) -> Path:
+def write_memory_prompt(memory: Optional[Path], state_dir: Optional[str] = None) -> Path:
     """The instructions handed to Claude with `--append-system-prompt-file` (a file, so no shell
-    quoting of a paragraph typed into the window)."""
+    quoting of a paragraph typed into the window). With no memory folder the file still carries
+    every rule but the shared-memory paragraph, so the spoken-turn refusals never go missing."""
     folder = Path(state_dir or config_mod.load().state_dir)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / MEMORY_PROMPT_FILE
-    path.write_text(MEMORY_PROMPT.format(memory=memory.as_posix()), encoding="utf-8")
+    text = PROMPT_WITH_MEMORY.format(memory=spelled(memory)) if memory is not None else MEMORY_PROMPT
+    path.write_text(text, encoding="utf-8")
     return path
+
+
+def spelled(path) -> str:
+    """A folder in one spelling, forward slashes. Under MSYS2 `Path` is posix, so `as_posix()`
+    keeps the backslashes of a Windows root like `LOCALAPPDATA` and the glob adds forward ones:
+    the Assistant was handed `C:\\Users\\...\\Local/Claude-Data/...` (2026-11-18)."""
+    return str(path).replace("\\", "/")
 
 
 def _start(provider, folder: str, resume: Optional[str], settings=None, state_dir: str = ""):
@@ -501,9 +532,12 @@ def _start(provider, folder: str, resume: Optional[str], settings=None, state_di
         options["start_effort"] = settings.effort
         memory = memory_dir(settings)
         if memory is not None:
-            options["add_dirs"] = [str(memory)]
-            options["auto_memory_dir"] = memory.as_posix()
-            options["append_system_prompt_file"] = str(write_memory_prompt(memory, state_dir))
+            options["add_dirs"] = [spelled(memory)]
+            # Pantheon put this folder on the command line itself, so its add-dir question
+            # (Claude Code 2.1.326+) is answered yes at launch (`dialogs.may_auto_answer`).
+            options["own_add_dirs"] = [spelled(memory)]
+            options["auto_memory_dir"] = spelled(memory)
+        options["append_system_prompt_file"] = str(write_memory_prompt(memory, state_dir))
     if resume:
         options["resume"] = resume
     elif settings is not None and settings.name:

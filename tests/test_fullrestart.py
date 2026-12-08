@@ -241,6 +241,22 @@ def test_end_sessions_ends_base_and_grouped_but_not_others_or_the_hold(tmp_path)
     assert not any(c[0] == "kill-session" and "main" in c[2] for c in fake.calls)
 
 
+def test_a_quiet_codex_job_is_kept_running_and_parked(tmp_path):
+    cfg = _cfg(tmp_path)
+    rows = [
+        _row("codex-q", AgentStatus.QUIET, provider="codex", window=7, name="codex:long",
+             pane="%7", job_id="codex-q"),
+        _row("codex-d", AgentStatus.DONE, provider="codex", window=8, name="codex:old",
+             pane="%8", job_id="codex-d"),
+    ]
+    snap, problems = full.build_snapshot(cfg, rows)
+    assert problems == []
+    assert [(c["job_id"], c["action"]) for c in snap["codex"]] == [
+        ("codex-q", "keep-running"), ("codex-d", "finished")]
+    moved, failed = full.park_codex(cfg, snap, run=FakeTmux(fail={"has-session"}))
+    assert moved == ["codex:long"] and failed == []
+
+
 def test_running_codex_jobs_are_parked_and_come_back(tmp_path):
     cfg = _cfg(tmp_path)
     snap = {"codex": [

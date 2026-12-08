@@ -185,3 +185,32 @@ def test_resolve_model_unknown_tier_falls_back_to_default_tier():
 def test_build_fallback_command_omits_unset_flags():
     argv = delegate.build_fallback_command("do it")
     assert argv == ["delegate-claude", "do it"]
+
+
+def test_worker_window_runs_claude_through_the_mouse_relay(monkeypatch, tmp_path):
+    # Audit 2026-11-18 finding 9: this window's command never loads ~/.bashrc's wrapper.
+    relay = tmp_path / "claude-relay"
+    relay.write_text("")
+    monkeypatch.setattr(delegate, "RELAY", relay)
+    line = delegate.build_claude_invocation("do it")
+    assert f"exec -a claude /usr/bin/python3 {delegate.msys_path(relay)} claude --model " in line
+    assert "'" not in line
+
+
+@pytest.mark.parametrize("given, want", [
+    ("D:\\work\\pantheon\\bin\\claude-relay", "/d/work/pantheon/bin/claude-relay"),
+    ("D:/work/bin/claude-relay", "/d/work/bin/claude-relay"),
+    ("/d/work/bin/claude-relay", "/d/work/bin/claude-relay"),
+])
+def test_relay_path_is_written_the_way_the_msys_side_reads_it(given, want):
+    # Re-audit finding 8: a native Windows caller builds the same line.
+    class P:
+        def __str__(self):
+            return given
+    assert delegate.msys_path(P()) == want
+
+
+def test_worker_window_runs_plain_claude_when_the_relay_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(delegate, "RELAY", tmp_path / "nope")
+    line = delegate.build_claude_invocation("do it")
+    assert "exec -a" not in line and " claude --model " in line

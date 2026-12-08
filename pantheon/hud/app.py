@@ -259,6 +259,42 @@ def _dropping_line(parts: list[tuple[str, str, str]], width: int) -> Text:
     return out
 
 
+def _fmt_day_clock(iso: Optional[str], clock: str = "24h") -> str:
+    """`Fri 19:46` -- the weekly reset is days away, so it carries its weekday."""
+    when = parse_ts(iso)
+    if when is None:
+        return "?"
+    try:
+        day = when.astimezone().strftime("%a")
+    except (ValueError, OSError):
+        return "?"
+    return f"{day} {format_clock(when, clock)}"
+
+
+def _reset_parts(usage: dict, clock: str = "24h", countdown: Optional[str] = None,
+                 compact: bool = False) -> list[tuple[str, str, str]]:
+    """`5h resets 21:36` and `week resets Fri 19:46`, always both (`5h 21:36`, `wk Fri 19:46`
+    when `compact`). A window that has reset with no reading since reads `fresh since <time>`
+    (its next reset is set by the next run); a time nobody has reported reads `unknown`."""
+    def one(name: str, short: str, nxt: Optional[str], last: Optional[str], fmt) -> tuple:
+        if parse_ts(nxt) is not None:
+            label = f"{short} " if compact else f"{name} resets "
+            value = fmt(nxt, clock)
+            if countdown and name == "5h":
+                value = f"{value} (in {countdown})"
+            return (label, value, "bold")
+        if parse_ts(last) is not None:
+            word = "fresh" if compact else "fresh since"
+            return (f"{short} ", f"{word} {fmt(last, clock)}", "bold")
+        return (f"{short} " if compact else f"{name} resets ", "unknown", "bold")
+    return [
+        one("5h", "5h", usage.get("five_hour_resets_at"), usage.get("five_hour_last_reset_at"),
+            _fmt_clock),
+        one("week", "wk", usage.get("seven_day_resets_at"), usage.get("seven_day_last_reset_at"),
+            _fmt_day_clock),
+    ]
+
+
 def _batch_text(usage: dict, dot: str) -> Optional[str]:
     """The batch line for a provider's card, from the summary the collector folds into
     `usage["batch"]` (hud/limits.py). None when no batch has been started."""
@@ -488,7 +524,6 @@ class ProviderCard(Vertical):
             burn_text = f"{_fmt_money(burn_cost)}/h"
         else:
             burn_text = None          # unknown: the field goes, never `burn ?`
-        resets = usage.get("five_hour_resets_at")
         today = usage.get("cost_today_usd")
         parts = []
         if "burn" not in hide and burn_text:
@@ -497,8 +532,6 @@ class ProviderCard(Vertical):
         if proj:
             style = self._projection_style(proj) if proj.get("caution") else "bold"
             parts.append(("at reset ", planning.projection_words(proj), style))
-        if "resets" not in hide and parse_ts(resets) is not None:
-            parts.append(("resets ", _fmt_clock(resets, self._clock), "bold"))
         if "today" not in hide and today is not None:
             parts.append(("today ", _fmt_money(today), f"bold {theme.TOKENS['chrome']}"))
         # How old the reading is sits in the card's bottom-right corner (`_set_title`), for
@@ -521,24 +554,49 @@ class ProviderCard(Vertical):
         else:
             runs_style = "bold"
         countdown = calc.format_duration(calc.seconds_until(resets))
-        parts = []
+        # Both reset times lead this line so a narrow card drops everything else first, never a
+        # reset: the card always shows the next 5-hour and weekly reset.
+        # The countdown rides on the 5-hour time: `5h resets 22:22 (in 1h40m)`. Narrower cards
+        # drop the countdown, then shorten the labels (`5h 22:22   wk Fri 19:46`), before any
+        # reset time or other field goes.
+        others = []
         batch = _batch_text(usage, "·")
         if batch and "batch" not in hide:
-            # The work-the-plate batch: what this run has cost so far. First, so a narrow card drops it last.
-            parts.append(("batch ", batch, "bold"))
-        if "resets_in" not in hide and countdown != "?":
-            parts.append(("resets in ", countdown, "bold"))
+            # The work-the-plate batch: what this run has cost so far.
+            others.append(("batch ", batch, "bold"))
         if "runs_out" not in hide and runs_out != "?":
-            parts.append(("runs out ", runs_out_text, runs_style))
+            others.append(("runs out ", runs_out_text, runs_style))
         context = usage.get("context_pct")
-        if context is None or "memory" in hide:
-            return _dropping_line(parts, width)
-        mem = ("memory ", f"{_fmt_pct(context)} {calc.context_band(context)}", "bold")
-        combined = _dropping_line(parts + [mem], width)
-        if "memory" not in combined.plain:
-            fallback = [parts[0], mem] if parts else [mem]
-            combined = _dropping_line(fallback, width)
-        return combined
+        mem = None
+        if context is not None and "memory" not in hide:
+            mem = ("memory ", f"{_fmt_pct(context)} {calc.context_band(context)}", "bold")
+
+        def build(resets: list) -> Text:
+            parts = resets + others
+            if mem is None:
+                return _dropping_line(parts, width)
+            combined = _dropping_line(parts + [mem], width)
+            if "memory" not in combined.plain:
+                # Keep the reset times (or, without them, the first field), then memory.
+                combined = _dropping_line((resets or parts[:1]) + [mem], width)
+            return combined
+
+        if "resets" in hide:
+            return build([])
+        tick = countdown if "resets_in" not in hide and countdown != "?" else None
+        variants = []
+        for compact in (False, True):
+            if tick:
+                variants.append(_reset_parts(usage, self._clock, tick, compact))
+            variants.append(_reset_parts(usage, self._clock, None, compact))
+        best, best_score = None, None
+        for resets in variants:
+            line = build(resets)
+            shown = sum(1 for label, value, _s in resets if label + value in line.plain)
+            score = (shown, len(line.plain.split("   ")) if line.plain else 0)
+            if best_score is None or score > best_score:
+                best, best_score = line, score
+        return best
 
 
 class NeedsYouCard(Vertical):

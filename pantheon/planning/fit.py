@@ -18,8 +18,14 @@ from typing import Iterable, Optional
 
 from ..hud import limits
 from ..hud import planning as P
+from . import codex_burn
 
 PROVIDERS = ("claude", "codex")
+
+# calibration/README.md "Codex burn rate": median uncached tokens per 1% of the 5-hour bar over
+# 17 windows. The Codex lane's fallback when fewer than MIN_CODEX_WINDOWS live windows measure.
+CODEX_CALIBRATION_TOKENS_PER_POINT = 20_070
+MIN_CODEX_WINDOWS = 3
 
 # The README's measured figures, used ONLY when `refit` finds nothing on file for that lane -- e.g. a fresh
 # state directory. Labelled `seeded, not fitted` on screen. Codex has none: it is not measured.
@@ -92,12 +98,32 @@ def token_table(rows: Iterable[dict]) -> dict:
     return out
 
 
+def codex_rate(rows: Iterable[dict]) -> P.Rate:
+    """Codex's five-hour points per 100k tokens, from window-level measurement
+    (`codex_burn`: uncached tokens per 1% of the 5-hour bar, median over live windows). The usual
+    pairing in `limits.refit` finds no Codex job (the runner logs every `before` under repo
+    `burn-check`), so Codex gets its own lane. Fewer than `MIN_CODEX_WINDOWS` measurable windows:
+    the calibration/README.md figure, labelled `calibration figure, not a live measure`.
+    The weekly bar is not used for planning."""
+    try:
+        result = codex_burn.derive(r for r in rows or () if limits._provider(r) == "codex")
+        summary = codex_burn.summarise(result.five_hour)
+    except Exception:
+        summary = {"windows": 0, "median": None}
+    if summary["median"] and summary["windows"] >= MIN_CODEX_WINDOWS:
+        samples = tuple(100_000.0 / s.per_point for s in result.five_hour
+                        if s.rise >= codex_burn.MIN_RISE and s.per_point)
+        return P.Rate(100_000.0 / summary["median"], samples, P.FITTED)
+    return P.Rate(100_000.0 / CODEX_CALIBRATION_TOKENS_PER_POINT, (), P.CALIBRATION)
+
+
 def per_100k(rows: Iterable[dict], lane: str = P.TOGETHER) -> dict:
     """`(provider, window) -> planning.Rate` for one lane (`planning.TOGETHER` or `SERIAL`).
     Fitted from `limits.refit`; the README figure (labelled seeded) only when refit has nothing;
     `Rate(None)` -- not enough data -- when neither exists (Codex today)."""
     rows = list(rows or ())
     out: dict = {}
+    codex = None
     for provider in PROVIDERS:
         fit = limits.refit(rows, provider, detail=True)
         for window in P.WINDOWS:
@@ -106,6 +132,9 @@ def per_100k(rows: Iterable[dict], lane: str = P.TOGETHER) -> dict:
             samples = tuple(v for v in (fit.get(list_key) or ()) if v is not None)
             if mid is not None:
                 out[(provider, window)] = P.Rate(float(mid), samples, P.FITTED)
+            elif provider == "codex" and window == "five_hour":
+                codex = codex or codex_rate(rows)
+                out[(provider, window)] = codex
             elif (provider, lane, window) in README_FALLBACK:
                 out[(provider, window)] = P.Rate(README_FALLBACK[(provider, lane, window)], (), P.SEEDED)
             else:

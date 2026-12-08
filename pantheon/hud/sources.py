@@ -351,7 +351,7 @@ def statusline_mtimes(directory) -> dict[str, float]:
 def statusline_line(data: dict, account: Optional[ProviderUsage] = None,
                     now: Optional[float] = None) -> str:
     """The one short line `bin/statusline_capture` prints back so Claude Code's own status bar
-    keeps working, e.g. `5h 61% · wk 44% · ctx 32% · $27.18 · Fable 5.1`.
+    keeps working, e.g. `5h 61% · wk 44% · ctx 32% · $27.18 · Fable 5.2`.
 
     The 5-hour and weekly numbers are account-wide, so they come from `account` (what
     `claude_from_statusline` reads over every capture) when given: an idle session's own payload
@@ -528,9 +528,18 @@ def codex_rate_limits(codex_home, files_scanned: int = CODEX_LOG_FILES_SCANNED,
                     continue
                 found = True   # Codex did report; an expired window still counts as a report
                 reset_epoch = _num(window.get("resets_at"))
-                if _window_expired(reset_epoch, clock):
-                    continue
                 minutes = _num(window.get("window_minutes")) or 0
+                if _window_expired(reset_epoch, clock):
+                    # That window has reset and Codex has logged nothing since, so this machine's
+                    # Codex has used 0% of the new one; an old reading must not blank the card.
+                    # The new window's reset time is unknown until Codex runs.
+                    if minutes <= 24 * 60:
+                        usage.five_hour_pct = 0.0
+                        usage.five_hour_last_reset_at = _iso(reset_epoch)
+                    else:
+                        usage.seven_day_pct = 0.0
+                        usage.seven_day_last_reset_at = _iso(reset_epoch)
+                    continue
                 reset = _iso(reset_epoch)
                 if minutes <= 24 * 60:
                     usage.five_hour_pct, usage.five_hour_resets_at = pct, reset
@@ -678,10 +687,14 @@ def collect(cfg, write: bool = True, slow: bool = True, poll_account: bool = Fal
     # one rule for "how old is this number" (calc.usage_as_of).
     codex.five_hour_as_of = codex.reported_at if codex.five_hour_pct is not None else None
     codex.seven_day_as_of = codex.reported_at if codex.seven_day_pct is not None else None
+    # A fresh window's 0% is inferred from an old log line, not a new reading: it keeps that
+    # line's age on the card and never enters the burn history (each pass would add a
+    # synthetic zero and later pair it with the next real reading as a false spike).
+    inferred_five = bool(getattr(codex, "five_hour_last_reset_at", None))
 
     history = _history(
         previous, claude.five_hour_pct, getattr(claude, "five_hour_as_of", None) or stamp,
-        codex.five_hour_pct, codex.five_hour_as_of,
+        None if inferred_five else codex.five_hour_pct, codex.five_hour_as_of,
         claude_resets_at=claude.five_hour_resets_at, codex_resets_at=codex.five_hour_resets_at,
     )
     now = _now_epoch()
@@ -700,6 +713,11 @@ def collect(cfg, write: bool = True, slow: bool = True, poll_account: bool = Fal
                 usage.five_hour_pct, history[f"{key}_samples"], usage.five_hour_resets_at, now=now)
     except Exception as exc:
         log.warning("projection skipped: %s", exc)
+    if inferred_five:
+        # The samples belong to the window that already reset: no burn, no projection, until
+        # Codex reports from the new one.
+        codex.burn_pct_per_hour = None
+        codex.projection = None
     claude.fetched_at = stamp
     codex.fetched_at = stamp
 

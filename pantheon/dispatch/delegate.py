@@ -75,14 +75,40 @@ def env_prefix() -> str:
     return "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT;"
 
 
+RELAY = Path(__file__).resolve().parents[2] / "bin" / "claude-relay"
+RELAY_PYTHON = "/usr/bin/python3"  # resolved on the SSH side (MSYS2), not by the caller
+
+
+def msys_path(p: Path) -> str:
+    """`C:\\x\\y` or `C:/x/y` -> `/c/x/y`; a POSIX path is returned as is. The window runs on
+    the MSYS2 side whatever Python built the line (native Windows or MSYS2)."""
+    s = str(p).replace("\\", "/")
+    if len(s) > 1 and s[1] == ":":
+        s = "/" + s[0].lower() + s[2:]
+    return s
+
+
+def relay_prefix() -> str:
+    """`bin/claude-relay` in front of claude (drops plain mouse motion that would type junk
+    into the prompt), named `claude` so the pane still reads as a Claude pane. This
+    window's command runs without ~/.bashrc, so the shell wrapper that adds it elsewhere never
+    runs here. Empty when the relay file is missing (same disk as the SSH side). No quotes or
+    spaces: the line sits inside the ssh single quotes and tmux double quotes."""
+    path = msys_path(RELAY)
+    if RELAY.is_file() and " " not in path:
+        return f"exec -a claude {RELAY_PYTHON} {path} "
+    return ""
+
+
 def build_claude_invocation(task: str, *, tier: Optional[str] = None, model: Optional[str] = None,
                             perm: Optional[str] = None) -> str:
-    """The command line typed into the new tmux window's shell -- env-scrub opt-out, then
-    `claude` with the resolved model/permission and the task as its one argument."""
+    """The new tmux window's command -- env-scrub opt-out, then `claude` (through the mouse
+    relay when present) with the resolved model/permission and the task as its one argument."""
     resolved_model = resolve_model(tier, model)
     resolved_perm = perm or DEFAULT_PERM
     escaped_task = task.replace("\\", "\\\\").replace('"', '\\"')
-    return f'{env_prefix()} claude --model {resolved_model} --permission-mode {resolved_perm} "{escaped_task}"'
+    return (f'{env_prefix()} {relay_prefix()}claude --model {resolved_model} '
+            f'--permission-mode {resolved_perm} "{escaped_task}"')
 
 
 def job_id_for(project: str, now: Optional[float] = None) -> str:

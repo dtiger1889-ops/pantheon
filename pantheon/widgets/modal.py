@@ -1164,7 +1164,8 @@ class TextPrompt(ModalScreen[Optional[str]]):
         area = self.query_one("#prompt-text", TextArea)
         row, col = area.cursor_location
         line = area.document.get_line(row)
-        token = complete_mod.token_at(line[:col]) or "/"
+        typed = complete_mod.token_at(line[:col])   # None: no slash token under the caret
+        token = typed or "/"
         matches = complete_mod.match(token, self._loaded_commands())
         if not matches:
             return
@@ -1172,7 +1173,8 @@ class TextPrompt(ModalScreen[Optional[str]]):
             [(c.name, c.name) for c in matches],
             {c.name: c.description for c in matches},
         )
-        start = (row, col - len(token))
+        # With no token the command is inserted at the caret; it replaces nothing before it.
+        start = (row, col - len(typed)) if typed else (row, col)
         self.app.push_screen(
             Pick(f"commands matching '{token}'", options),
             lambda chosen: self._completed(chosen, start, (row, col)),

@@ -1,5 +1,9 @@
 # pantheon .gitignore
 
+# ---- Files Claude Code generates when it loads a mod ----
+mods/*/tsconfig.json
+mods/*/.claude-plugin/types/
+
 # ---- Editor / OS noise ----
 .DS_Store
 Thumbs.db
@@ -27,6 +31,7 @@ node_modules/
 # ---- Claude Code / Codex managed worktrees + agent state ----
 .claude/worktrees/
 .claude/settings.local.json
+.claude/scheduled_tasks.lock
 
 # ---- Runtime state the deck writes (never history) ----
 state/

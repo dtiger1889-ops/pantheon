@@ -16,9 +16,11 @@ The other rows of `SIGNATURES` come from the installed binary's own text, not a 
 (bypass-permissions warning, several MCP servers at once, managed-settings approval, a broken
 settings file, a custom API key); `seen_live` says which is which.
 
-Only the folder-trust dialog may ever be answered without the user pressing a key, and only for a
-session Pantheon itself started in a folder he picked (`providers/claude.py`). Everything else is
-surfaced (supervisor row + toast), never answered.
+Only two questions may ever be answered without the user pressing a key, and only on a session
+Pantheon itself started (`providers/claude.py`): folder trust for a folder he picked, and the
+add-dir question (2.1.326+) for a folder Pantheon put on the command line as its own, i.e. the
+Assistant's shared memory folder (`may_auto_answer`). Everything else is surfaced (supervisor row
++ toast), never answered.
 """
 from __future__ import annotations
 
@@ -57,6 +59,13 @@ SIGNATURES: tuple[Signature, ...] = (
     Signature("trust_folder", ("do you trust the files in this folder",),
               "asking whether to trust {project}", yes_option="yes, proceed",
               no_effect="closes Claude in that window", auto_answer=True),
+    # Claude Code 2.1.326+: a folder passed with `--add-dir` that has no trust record of its own
+    # ("Adding a new directory: <folder> ... Your answer holds for this session." with `> No, exit`
+    # / `Yes, add it`). Never answered on its own merits: the launch answers it only for a folder
+    # Pantheon itself put on the command line and listed as its own (`may_auto_answer`).
+    Signature("add_dir", ("adding a new directory:", "yes, add it"),
+              "asking whether to add the folder {project}", yes_option="yes, add it",
+              no_effect="closes Claude in that window", seen_live=True),
     Signature("mcp_server", ("new mcp server found in this project",),
               "asking whether to use a new MCP server in {project}",
               no_effect="starts without that MCP server", seen_live=True),
@@ -117,15 +126,44 @@ def _flat(lines: list[str]) -> str:
 
 
 def _folder_after(lines: list[str], marker: str) -> Optional[str]:
-    """The first non-blank line after the one containing `marker` (the trust dialog prints the
-    folder there)."""
+    """The first non-blank block after the line containing `marker` (the trust and add-dir
+    dialogs print the folder there). A path wider than the pane wraps onto the next lines with no
+    space, so the block's lines are joined back together."""
     for i, line in enumerate(lines):
         if marker in line.lower():
-            for nxt in lines[i + 1:]:
-                if nxt.strip():
-                    return _clean(nxt)
-            return None
+            rest = lines[i + 1:]
+            while rest and not rest[0].strip():
+                rest = rest[1:]
+            block = []
+            for nxt in rest:
+                if not nxt.strip():
+                    break
+                block.append(_clean(nxt))
+            return "".join(block) or None
     return None
+
+
+_FOLDER_MARKS = {"trust_folder": "accessing workspace:", "add_dir": "adding a new directory:"}
+
+
+def _folder_key(folder: str) -> str:
+    """One spelling of a Windows folder for comparing: forward slashes, no trailing slash,
+    lower case, no whitespace (the dialog prints backslashes; Pantheon passes forward slashes; a
+    path wrapped at a space loses or keeps that space depending on the wrap, so spaces never count)."""
+    return "".join(str(folder).split()).replace("\\", "/").rstrip("/").lower()
+
+
+def may_auto_answer(dialog: Dialog, own_add_dirs=()) -> bool:
+    """Whether a Pantheon launch may answer this question yes without a key from the user: folder
+    trust (he picked the folder), or the add-dir question for a folder Pantheon itself put on the
+    command line and listed in `own_add_dirs` (the Assistant's shared memory folder). Any other
+    folder's add-dir question is left for the user."""
+    if dialog.auto_answer:
+        return True
+    if dialog.kind != "add_dir" or not dialog.folder:
+        return False
+    want = _folder_key(dialog.folder)
+    return any(_folder_key(d) == want for d in own_add_dirs or () if str(d).strip())
 
 
 def _short_name(folder: Optional[str]) -> Optional[str]:
@@ -144,7 +182,8 @@ def detect(screen: str, project: Optional[str] = None) -> Optional[Dialog]:
     flat = _flat(region)
     for sig in SIGNATURES:
         if all(n in flat for n in sig.needles):
-            folder = _folder_after(region, "accessing workspace:") if sig.kind == "trust_folder" else None
+            mark = _FOLDER_MARKS.get(sig.kind)
+            folder = _folder_after(region, mark) if mark else None
             name = _short_name(folder) or project or "this folder"
             text = "\n".join(_clean(l) for l in region).strip("\n")
             return Dialog(sig.kind, sig.reason.format(project=name), text, sig.yes_option,

@@ -118,6 +118,49 @@ def test_apply_with_no_cfg_argument_reads_app_cfg():
     assert app.theme == "light"
 
 
+def _started_on(tmp_path, toml_text, preset=None):
+    """Write `toml_text` to a pantheon.toml (then let the Settings screen's own writer save
+    `preset`, when given), load it as the deck would at start, and say which theme it starts on."""
+    from textual.app import App
+
+    from pantheon.appearance import palette
+
+    path = tmp_path / "pantheon.toml"
+    path.write_text(toml_text, encoding="utf-8")
+    if preset:
+        palette.apply_preset(path, preset)
+    app = App()
+    theme.apply(app, config_mod.load(path))
+    return app.theme
+
+
+def test_a_preset_saved_by_settings_is_what_the_deck_starts_on(tmp_path):
+    # Settings writes `[theme] preset`; the file below also says `[appearance] theme = "pantheon"`.
+    appearance = '[appearance]\ntheme = "pantheon"\n'
+    assert _started_on(tmp_path, appearance, preset="high-contrast") == "high-contrast"
+    assert _started_on(tmp_path, appearance, preset="light") == "light"
+    assert _started_on(tmp_path, "", preset="light") == "light"
+
+
+def test_a_file_with_neither_theme_key_starts_on_pantheon(tmp_path):
+    assert _started_on(tmp_path, 'vault = "C:/v"\n') == "pantheon"
+
+
+def test_a_file_with_only_appearance_theme_behaves_as_before(tmp_path):
+    assert _started_on(tmp_path, '[appearance]\ntheme = "light"\n') == "light"
+
+
+def test_the_saved_preset_wins_over_appearance_theme_and_pantheon_is_a_real_pick(tmp_path):
+    both = '[appearance]\ntheme = "light"\n'
+    assert _started_on(tmp_path, both, preset="high-contrast") == "high-contrast"
+    assert _started_on(tmp_path, both, preset="pantheon") == "pantheon"
+
+
+def test_an_unknown_saved_preset_falls_back_to_appearance_theme_then_pantheon(tmp_path):
+    assert _started_on(tmp_path, '[appearance]\ntheme = "light"\n[theme]\npreset = "nope"\n') == "light"
+    assert _started_on(tmp_path, '[theme]\npreset = "nope"\n') == "pantheon"
+
+
 def test_light_theme_is_not_dark():
     light = theme.make_light_theme()
     assert light.dark is False

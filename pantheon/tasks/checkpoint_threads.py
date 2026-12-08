@@ -6,16 +6,21 @@ between the grammar and the module that reads a file off disk.
 
 The convention this parses: a bulleted list under
 `## Open threads`, each bullet leading with a bolded title that carries bracket tags --
-`[the user]`/`[agent]` for who moves it, `[low]`/`[high]` for priority, and an optional
+`[<owner>]`/`[agent]` for who moves it, `[low]`/`[high]` for priority, and an optional
 `[gates: ...]` naming what it is blocked on. Not every project (or every bullet) uses the bracket
 vocabulary; a bare `- **Title.**` or even a plain `- Title.` bullet is still a valid thread, just
-with `owner="unknown"` and `priority="normal"`.
+with `owner="unknown"` and `priority="normal"`. `<owner>` is the `[owner]` name from pantheon.toml
+(`config.Owner.name`); a parsed thread's `owner` is that name in lower case.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Optional
+
+from ..config import Owner
+
+DEFAULT_OWNER = Owner().tag
 
 _SECTION_RE = re.compile(r"^##\s*open threads\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^##\s+\S")
@@ -30,7 +35,7 @@ class Thread:
     """One `## Open threads` bullet, mapped onto plain fields a queue row can use directly."""
 
     title: str
-    owner: str = "unknown"                 # "the user" | "agent" | "unknown"
+    owner: str = "unknown"                 # the owner tag (lower case) | "agent" | "unknown"
     priority: str = "normal"               # "high" | "low" | "normal"
     gates: Optional[str] = None            # the text after "gates:", or None
     detail: str = ""                       # everything after the bold title, continuations included
@@ -118,7 +123,7 @@ def _bracket_tags(text: str) -> list[str]:
     return tags
 
 
-def _tags(text: str) -> tuple[str, str, Optional[str]]:
+def _tags(text: str, owner_tag: str = DEFAULT_OWNER) -> tuple[str, str, Optional[str]]:
     """(owner, priority, gates) from the bracket tags in `text`; the first of each kind wins."""
     owner, priority, gates = "unknown", "normal", None
     for tag in _bracket_tags(text):
@@ -126,7 +131,7 @@ def _tags(text: str) -> tuple[str, str, Optional[str]]:
         gate_m = _GATES_RE.match(tag.strip())
         if gate_m is not None:
             gates = gates or gate_m.group(1).strip()
-        elif low in ("the user", "agent") and owner == "unknown":
+        elif low in (owner_tag, "agent") and owner == "unknown":
             owner = low
         elif low in ("low", "high") and priority == "normal":
             priority = low
@@ -134,7 +139,7 @@ def _tags(text: str) -> tuple[str, str, Optional[str]]:
     return owner, priority, gates
 
 
-def _parse_bullet(bullet: str) -> Thread:
+def _parse_bullet(bullet: str, owner_tag: str = DEFAULT_OWNER) -> Thread:
     m = _BOLD_RE.match(bullet)
     if m is not None:
         bold, rest = m.group(1).strip(), m.group(2).strip()
@@ -147,10 +152,10 @@ def _parse_bullet(bullet: str) -> Thread:
         else:
             bold, rest = bullet[: sentence_end + 1].rstrip("."), bullet[sentence_end + 2:].strip()
 
-    owner, priority, gates = _tags(bold)
+    owner, priority, gates = _tags(bold, owner_tag)
     # Most projects write the tags at the END of the bullet (`... No pointer. [agent] [low]`), not
     # in the bold title; a field the title leaves unset falls back to the first tag in the rest.
-    rest_owner, rest_priority, rest_gates = _tags(rest)
+    rest_owner, rest_priority, rest_gates = _tags(rest, owner_tag)
     if owner == "unknown":
         owner = rest_owner
     if priority == "normal":
@@ -163,10 +168,12 @@ def _parse_bullet(bullet: str) -> Thread:
     return Thread(title=title, owner=owner, priority=priority, gates=gates, detail=rest)
 
 
-def parse_open_threads(text: str) -> list[Thread]:
+def parse_open_threads(text: str, owner: str = DEFAULT_OWNER) -> list[Thread]:
     """Every top-level bullet under `## Open threads`, in file order. `[]` when the file has no
-    such section (never an error -- see `_find_section`)."""
+    such section (never an error -- see `_find_section`). `owner` is the name in the owner tag
+    (`[owner]` in pantheon.toml, `Owner.name`), matched in any case."""
     section = _find_section(text)
     if section is None:
         return []
-    return [_parse_bullet(b) for b in _split_bullets(section)]
+    owner_tag = owner.strip().lower() or DEFAULT_OWNER
+    return [_parse_bullet(b, owner_tag) for b in _split_bullets(section)]

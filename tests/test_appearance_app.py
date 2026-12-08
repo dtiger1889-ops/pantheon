@@ -24,6 +24,21 @@ def _toml_copy(tmp_path):
     return dst
 
 
+def test_a_preset_picked_in_settings_is_the_theme_the_deck_restarts_on(tmp_path):
+    from textual.app import App
+
+    from pantheon import theme as theme_mod
+
+    cfg = _cfg(tmp_path)
+    toml_path = _toml_copy(tmp_path)          # says `[appearance] theme = "pantheon"`
+
+    appearance_app.apply_preset_action("high-contrast", cfg=cfg, toml_path=toml_path)
+
+    restarted = App()
+    theme_mod.apply(restarted, config_mod.load(toml_path))
+    assert restarted.theme == "high-contrast"
+
+
 # ---------------------------------------------------------------- acceptance 5
 
 

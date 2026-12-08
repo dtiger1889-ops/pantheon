@@ -190,6 +190,10 @@ class Health:
     # A pane with no session in it (a bare shell with nothing running under it, or a dead pane)
     # whose screen has not changed for this many minutes is closed; 0 = never.
     close_empty_minutes: int = 5
+    # A view (tmux client) of this deck's session with no input for this many minutes is detached
+    # once another of its views has had input since; a lone view is never touched; 0 = never.
+    # Each view costs the server a redraw of every change, so a forgotten one should not linger.
+    detach_idle_view_minutes: int = 15
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Health":
@@ -399,6 +403,35 @@ class Deck:
         return cls(**kwargs)
 
 
+@dataclass(frozen=True)
+class Owner:
+    """`[owner]` in pantheon.toml: the person the deck works for.
+
+    `name` is the owner tag in a project's "Open threads" list (`[<name>]`, any case; the other
+    owner is `[agent]`), the drill-down's "Needs <name>" tab, and the dispatch briefing's
+    note line. `queue_view` is the name of the Base view that holds the owner's own tasks, and
+    `queue_short` is that view's shorter name on the phone's tab strip. A blank value keeps the
+    default."""
+
+    name: str = "the user"
+    queue_view: str = "My queue"
+    queue_short: str = "Mine"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Owner":
+        kwargs = {}
+        for key in cls.__dataclass_fields__:
+            value = str((data or {}).get(key, "") or "").strip()
+            if value:
+                kwargs[key] = value
+        return cls(**kwargs)
+
+    @property
+    def tag(self) -> str:
+        """The owner value a parsed thread carries: `name` in lower case."""
+        return self.name.lower()
+
+
 # Where throwaway trials run (a test tmux server, a probe folder): their transcripts are real
 # Claude conversations, but they are not the user's projects.
 DEFAULT_HIDE_FOLDERS = ("C:/msys64/tmp", "/tmp", "%LOCALAPPDATA%/Temp", "C:/Windows/Temp")
@@ -503,6 +536,7 @@ class Config:
     voice: dict[str, Any] = field(default_factory=dict)  # `[voice]`; read only through
                                                           # voice_endpoint.Settings
     deck: dict[str, Any] = field(default_factory=dict)  # `[deck]`; read only through deck_settings()
+    owner: dict[str, Any] = field(default_factory=dict)  # `[owner]`; read only through owner_settings()
     health: dict[str, Any] = field(default_factory=dict)  # `[health]`; read only through
                                                            # health_settings()
     state_dir: str = str(STATE_DIR)
@@ -640,6 +674,10 @@ class Config:
     def deck_settings(self) -> Deck:
         """`self.deck` (the raw `[deck]` TOML dict) as a typed `Deck`."""
         return Deck.from_dict(self.deck)
+
+    def owner_settings(self) -> Owner:
+        """`self.owner` (the raw `[owner]` TOML dict) as a typed `Owner`."""
+        return Owner.from_dict(self.owner)
 
     def node_env(self) -> dict[str, str]:
         """Environment for anything that runs npx/ccusage (node dir first on PATH)."""

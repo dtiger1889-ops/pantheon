@@ -32,6 +32,11 @@ def test_activity_detail_names_a_running_tool_then_thinking_then_nothing():
                tool=m.ToolCall(id="1", name="Bash", summary="Bash x", result_text=None)),))
     assert s.activity_detail(running) == "running Bash x"
 
+    sentence = m.Conversation(session_id="s", path="p", items=(
+        m.Item(kind=m.TOOL, uuid="t",
+               tool=m.ToolCall(id="1", name="Read", summary="Reading x.py", result_text=None)),))
+    assert s.activity_detail(sentence) == "Reading x.py"
+
     thinking = m.Conversation(session_id="s", path="p", items=(m.Item(kind=m.THINKING, text="hmm"),))
     assert s.activity_detail(thinking) == "thinking"
 

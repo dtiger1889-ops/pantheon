@@ -256,8 +256,35 @@ def test_codex_rate_limits_drops_a_window_whose_reset_has_passed(tmp_path):
     home = _codex_home(tmp_path, "codex_session_with_limits.jsonl")
     usage = sources.codex_rate_limits(home, now=_AFTER_RESET)
     assert usage.source == "codex-log" and usage.reported_at
-    assert usage.five_hour_pct is None and usage.five_hour_resets_at is None
+    # The old 50% goes; a reset window with no run since is a fresh 0%.
+    assert usage.five_hour_pct == 0.0 and usage.five_hour_resets_at is None
     assert usage.seven_day_pct == 29.0
+    # ...but the card can still say when that window reset.
+    assert usage.five_hour_last_reset_at
+
+
+def test_both_windows_reset_keep_their_times_and_add_no_burn_samples(cfg, tmp_path):
+    """Audit 2026-11-18 findings 2-4: both reset windows keep their reset times; the inferred
+    0% never enters the burn history and never makes the old reading look new."""
+    _codex_home(tmp_path, "codex_session_with_limits.jsonl")   # its windows reset in 2026-09
+    first = sources.collect(cfg, slow=False)
+    second = sources.collect(cfg, slow=False)
+    codex = second["codex"]
+    assert codex["five_hour_pct"] == 0.0 and codex["five_hour_last_reset_at"]
+    assert codex["seven_day_pct"] == 0.0 and codex["seven_day_last_reset_at"]
+    assert codex["five_hour_as_of"] == codex["reported_at"]
+    assert not second["history"].get("codex_samples")
+    assert first["codex"]["burn_pct_per_hour"] is None and codex["burn_pct_per_hour"] is None
+
+
+def test_old_window_burn_does_not_survive_its_reset(cfg, tmp_path, monkeypatch):
+    """Audit rerun finding 2: rising samples from the window that already reset must not show
+    as the fresh window's burn."""
+    _codex_home(tmp_path, "codex_session_with_limits.jsonl")
+    monkeypatch.setattr(sources.calc, "burn_pct_per_hour", lambda *a, **k: 60.0)
+    picture = sources.collect(cfg, slow=False)
+    assert picture["codex"]["burn_pct_per_hour"] is None
+    assert picture["codex"]["projection"] is None
 
 
 def test_codex_rate_limits_says_unknown_when_the_log_has_none(tmp_path):

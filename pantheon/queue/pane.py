@@ -75,10 +75,19 @@ def pack_cells(cells: list[str], width: int, gap: str = "  ") -> list[str]:
 
 PHONE_TAB_NAMES = {
     "Quick wins": "Quick",
-    "My queue": "Mine",
     "Agent's plate": "Plate",
     "By project": "Project",
 }
+
+
+def phone_tab_name(cfg, name: str) -> str:
+    """A Base view's name on the phone's tab strip: the owner's own view (`[owner] queue_view`)
+    gets `queue_short`, the views every Sprints Base has get their short forms, the rest as is."""
+    settings = getattr(cfg, "owner_settings", None)
+    owner = settings() if callable(settings) else config.Owner()
+    if name == owner.queue_view:
+        return owner.queue_short
+    return PHONE_TAB_NAMES.get(name, name)
 SUMMARY_LINES = 2    # a summary wraps to two lines, then trails off with an ellipsis
 # decision 5: the toolbar collapses only when it does not fit (`RowToolbar.set_actions(width=)`);
 # the pane no longer computes its own `collapsed=` threshold -- it reads `RowToolbar.collapsed` back
@@ -320,6 +329,7 @@ class QueuePane(KeepAlive, Widget):
         self.message = ""
         self._message_style: Optional[str] = None
         self.rows_on_screen: list[TaskRow] = []
+        self._starting: set[str] = set()      # ids of tasks with a launch in flight
         self.providers: dict = {}
         self._marks: dict = {}
         self._last_body_text: Optional[str] = None   # perf sweep item 3: skip a no-op redraw
@@ -436,6 +446,15 @@ class QueuePane(KeepAlive, Widget):
             kept = [r for r in kept if matches(r, self.search_text)]
         return sorted(kept, key=tab.sort_key)
 
+    def _in_drawn_order(self, rows: list[TaskRow]) -> list[TaskRow]:
+        """Rows in the order the list draws them (grouped by heading), so the cursor number, the
+        highlighted row and `selected_row()` all index one list. Ungrouped tabs keep their order."""
+        tab = self.tabs[max(0, min(self.tab_index, len(self.tabs) - 1))] if self.tabs else None
+        headings = group_headings(rows, tab) if tab is not None else []
+        if not headings:
+            return rows
+        return [r for h in headings for r in rows if tab.group_by(r) == h]
+
     @property
     def tab(self) -> Optional[TabSpec]:
         return self.tabs[self.tab_index] if self.tabs else None
@@ -501,7 +520,7 @@ class QueuePane(KeepAlive, Widget):
                 return self._update_body(body, f"source: {kind}\n\n{KEYS_TEXT}")
             if self.view == "detail":
                 return self._update_body(body, self._detail_text(self.selected_row()))
-            self.rows_on_screen = self.rows_for_tab(self.tab_index)
+            self.rows_on_screen = self._in_drawn_order(self.rows_for_tab(self.tab_index))
             self.cursor = max(0, min(self.cursor, max(0, len(self.rows_on_screen) - 1)))
             width = self.size.width or 80
             if width >= NARROW:
@@ -613,7 +632,7 @@ class QueuePane(KeepAlive, Widget):
             line += "  " + "  ".join(extras)
         strip = []
         for i, tab in enumerate(self.tabs):
-            name = PHONE_TAB_NAMES.get(tab.name, tab.name) + ("*" if tab.name in flagged else "")
+            name = phone_tab_name(self.cfg, tab.name) + ("*" if tab.name in flagged else "")
             cell = f"{tab.key} {name} {tab_counts[i]}"
             strip.append(f"[{cell}]" if i == self.tab_index else cell)
         # The header has one column of padding each side (its CSS), so the strip packs to
@@ -1244,44 +1263,61 @@ class QueuePane(KeepAlive, Widget):
 
     def action_choose_worker(self) -> None:
         """`x`: a `Pick` naming who should work it."""
-        if self.selected_row() is None:
+        chosen = self.selected_row()
+        if chosen is None:
             return self._say("no task is highlighted, so there is nothing to work on")
         options = [
             PickOption(o.key, o.value, o.label,
                       disabled=(o.value == "ollama" and not self.cfg.providers.get("ollama", False)))
             for o in WHO_OPTIONS
         ]
-        self.app.push_screen(Pick("who works it", options), self._who_picked)
+        self.app.push_screen(Pick("who works it", options),
+                             functools.partial(self._who_picked, chosen.id))
 
-    def _who_picked(self, choice: Optional[str]) -> None:
+    def _who_picked(self, row_id: str, choice: Optional[str]) -> None:
         if choice is None:
             return self._say("nothing was dispatched")
         provider_name, interactive = WHO_VALUES[choice]
-        self._start(provider_name, interactive)
+        self._start(provider_name, interactive, row_id=row_id)
 
-    def _start(self, provider_name: str, interactive: Optional[bool], confirmed: bool = False) -> None:
-        row = self.selected_row()
+    def _row_by_id(self, row_id: str) -> Optional[TaskRow]:
+        return next((r for r in self._all_rows() if r.id == row_id), None)
+
+    def _start(self, provider_name: str, interactive: Optional[bool], confirmed: bool = False,
+               row_id: Optional[str] = None) -> None:
+        # A row id means "the task the user asked about", looked up again now: the list may have
+        # refreshed while a dialog was open, so the cursor no longer says which task that was.
+        if row_id is None:
+            row = self.selected_row()
+        else:
+            row = self._row_by_id(row_id)
+            if row is None:
+                return self._say("that task is no longer in the list, so nothing was started")
+        if row is not None and row.id in self._starting:
+            return self._say("that task is already starting; give it a moment")
         refusal = launch_mod.guard(row, self.cfg, self.agent_rows(), provider_name,
                                    self.providers.keys(), confirmed=confirmed)
         if refusal is not None:
             if refusal.needs_confirm:
                 self.app.push_screen(
                     Confirm(refusal.reason, yes_label="Yes, start it (y)"),
-                    functools.partial(self._work_confirmed, provider_name, interactive),
+                    functools.partial(self._work_confirmed, provider_name, interactive, row.id),
                 )
             else:
                 self._say(refusal.reason)
             return
         provider = self.providers[provider_name]
+        self._starting.add(row.id)
         self._say(f"starting {provider_name} in {row.project}...")
         # In a thread: the Claude launch waits on tmux for many seconds, and the deck must not
         # freeze while it does.
         self.run_worker(functools.partial(self._launch, row, provider, interactive), thread=True)
 
-    def _work_confirmed(self, provider_name: str, interactive: Optional[bool], confirmed: Optional[bool]) -> None:
+    def _work_confirmed(self, provider_name: str, interactive: Optional[bool], row_id: str,
+                        confirmed: Optional[bool]) -> None:
         if not confirmed:
             return self._say("left that task alone")
-        self._start(provider_name, interactive, confirmed=True)
+        self._start(provider_name, interactive, confirmed=True, row_id=row_id)
 
     def _launch(self, row: TaskRow, provider, interactive: Optional[bool]) -> None:
         try:
@@ -1289,11 +1325,13 @@ class QueuePane(KeepAlive, Widget):
         except Exception:
             log.exception("dispatch failed")
             self.app.call_from_thread(
-                self._done, None, f"could not start that agent; what went wrong is in {self.cfg.log_file}")
+                self._done, None, f"could not start that agent; what went wrong is in {self.cfg.log_file}",
+                row.id)
             return
-        self.app.call_from_thread(self._done, result, "")
+        self.app.call_from_thread(self._done, result, "", row.id)
 
-    def _done(self, result, fallback: str) -> None:
+    def _done(self, result, fallback: str, row_id: Optional[str] = None) -> None:
+        self._starting.discard(row_id)
         if result is None:
             self._say(fallback, warn=True)
         else:

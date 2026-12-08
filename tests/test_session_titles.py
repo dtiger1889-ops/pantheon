@@ -120,6 +120,15 @@ def test_html_entities_and_markdown_escapes_are_undone():
 def test_brief_preambles_are_dropped():
     assert titles.polish("User asks 2026-09-26: Dispatch an agent to spec the speaker") == \
         "Dispatch an agent to spec the speaker"
+    # the asker is "user" or the deck owner's name, so the label goes whoever owns the deck
+    assert titles.strip_preamble("Alex said 2026-09-26: Fix the backup job", owner="Alex") == \
+        "Fix the backup job"
+    assert titles.strip_preamble("User asks: Fix the backup job", owner="Alex") == "Fix the backup job"
+    # ...but any other word before "says:" is the subject, not a label
+    assert titles.strip_preamble("Pytest says: 3 tests fail on main", owner="Alex") == \
+        "Pytest says: 3 tests fail on main"
+    assert titles.strip_preamble("Alex said: Fix the backup job", owner="the user") == \
+        "Alex said: Fix the backup job"
     assert titles.polish("Read-only research for a spec, no edits or installs. Research Reddit API access") == \
         "Research Reddit API access"
     assert titles.polish("Use the log skill to separately record this failure") == \

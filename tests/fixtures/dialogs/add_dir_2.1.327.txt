@@ -1,0 +1,19 @@
+bash-5.3$ cd /tmp/trustprobe_a1 && /c/Home/x/.local/bin/claude.exe --add-dir "C:/msys64/tmp/adddir_untrusted_probe"
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Adding a new directory:
+
+ C:\msys64\tmp\adddir_untrusted_probe
+
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+
+ Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git settings of its
+ repository. Your answer holds for this session. Starting Claude Code in this directory and trusting it there lasts, and covers its whole repository or
+ everything below it.
+
+ Security guide
+
+ > No, exit
+   Yes, add it
+
+ Enter to confirm · Esc to cancel

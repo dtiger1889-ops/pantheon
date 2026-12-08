@@ -19,6 +19,29 @@ def test_load_the_shipped_example_toml():
     assert cfg.governor.get("dry_run") is True
 
 
+def test_owner_settings_default_to_neutral_words():
+    owner = config.Config().owner_settings()
+    assert (owner.name, owner.queue_view, owner.queue_short) == ("the user", "My queue", "Mine")
+    assert owner.tag == "the user"
+    # a blank value keeps the default; an unknown key is ignored
+    blank = config.Config(owner={"name": "  ", "queue_short": "", "colour": "red"}).owner_settings()
+    assert (blank.name, blank.queue_short) == ("the user", "Mine")
+
+
+def test_owner_settings_round_trip_through_load(tmp_path):
+    p = tmp_path / "p.toml"
+    p.write_text('[owner]\nname = "Alex"\nqueue_view = "Alex\'s list"\nqueue_short = "Alex"\n',
+                 encoding="utf-8")
+    owner = config.load(p).owner_settings()
+    assert (owner.name, owner.queue_view, owner.queue_short, owner.tag) == (
+        "Alex", "Alex's list", "Alex", "alex")
+
+
+def test_the_example_toml_ships_the_owner_defaults():
+    owner = config.load(config.PROJECT_ROOT / "pantheon.example.toml").owner_settings()
+    assert owner == config.Owner()
+
+
 def test_partial_toml_merges(tmp_path):
     p = tmp_path / "p.toml"
     p.write_text('refresh_seconds = 9\n[providers]\nollama = true\n[tools]\ntmux = "/x/tmux"\n', encoding="utf-8")

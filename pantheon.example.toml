@@ -99,6 +99,13 @@ prompt_line = true           # one usage line in Claude's context before each pr
 [deck]                       # the deck window itself
 tips = true                  # false = no rotating tip line above the key strip (desk width only)
 
+[owner]                      # who the deck works for
+name = "the user"            # the owner tag in a project's "Open threads" list ([the user], any
+                             # case; the other owner is [agent]), the drill-down's "Needs ..." tab
+                             # and the dispatch briefing's note line. Your own name works: "Alex".
+queue_view = "My queue"      # the name of the Base view that holds your own tasks
+queue_short = "Mine"         # that view's shorter name on the phone's tab strip
+
 [assistant]                  # the pinned Assistant: one always-on Claude session, one
                              # long conversation, a line at the top of SESSIONS (A). Dispatch
                              # without the Desktop app.
@@ -171,6 +178,7 @@ server_log_mb = 64           # past this size the server log rolls over to .prev
 freeze_log = true            # tmux's own log only while the server is not answering, off once it answers again
 alerts = ["deck", "toast", "ntfy"]   # ntfy uses [notify.ntfy] url and topic; never Telegram
 close_empty_minutes = 5      # close a tmux pane with no session in it (empty shell or dead pane) after this long unchanged; 0 = never
+detach_idle_view_minutes = 15  # detach a view of this deck with no input this long once another of its views has had input since; a lone view stays; 0 = never
 
 [tools]
 ccusage = ""  # "" = via npx; point this at a local install once one exists

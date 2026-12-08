@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..config import Owner
 from ..models import TaskRow
 
 TEMPLATE = """\
@@ -19,7 +20,7 @@ Tracker id: {tracker_id} (one stable name for this piece of work; use it in the 
 You are working the Sprint "{summary}" for project {project} (row file: {row_path}).
 Context the row carries: tier {tier}, effort {complexity}, est_context {est_context}, status {status}.
 Claude's last reply on the row (may hold a suggested default): {reply}.
-Note on the row: {note}.
+{owner}'s note on the row: {note}.
 Source note: {source} (read it from the vault if you need it; the vault is at {vault}).
 Rules: orient from this project's CLAUDE.md and CHECKPOINT.md first, as any session would. Do the work. Record completion in the project CHECKPOINT and the source note. Do NOT edit the Sprint row file itself; Pantheon and the vault sweeps own it. When finished, say DONE and one line of what changed."""
 
@@ -60,8 +61,16 @@ def _or(value, fallback: str = "none") -> str:
     return text or fallback
 
 
+def _owner_name(cfg) -> str:
+    """`[owner] name`, capitalised to open a line ("the user" -> "The user")."""
+    settings = getattr(cfg, "owner_settings", None)
+    name = (settings() if callable(settings) else Owner()).name
+    return name[:1].upper() + name[1:]
+
+
 def build(row: TaskRow, cfg) -> str:
     return TEMPLATE.format(
+        owner=_owner_name(cfg),
         tracker_id=tracker_id(row),
         summary=_or(row.summary, "(no summary)"),
         project=_or(row.project),

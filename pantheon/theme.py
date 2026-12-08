@@ -165,8 +165,12 @@ def apply(app, cfg=None) -> None:
         cfg = config_mod.load()
     for factory in THEME_FACTORIES.values():
         app.register_theme(factory())
+    # Startup order: `[theme] preset` (what the Settings screen saves) when it names a known
+    # theme, else `[appearance] theme`, else `pantheon`.
+    raw_theme = getattr(cfg, "theme", None)
+    saved = raw_theme.get("preset") if isinstance(raw_theme, dict) else None
     wanted = getattr(cfg, "appearance_settings", None)
-    theme_name = wanted().theme if callable(wanted) else "pantheon"
+    theme_name = saved if saved in THEME_FACTORIES else (wanted().theme if callable(wanted) else "pantheon")
     if theme_name not in THEME_FACTORIES:
         # Unknown theme name: start on the default rather than crash or draw nothing.
         theme_name = "pantheon"

@@ -283,3 +283,56 @@ def test_a_window_that_is_gone_is_never_confused_with_the_current_pane(tmp_path,
     assert result == {"ok": False, "action": "none", "message": "window 4 is not there any more"}
     assert fake.windows[0]["panes"] == ["%0", "%4"]
     assert stage.current(cfg).pane_id == "%4"
+
+
+def test_close_staged_ends_only_the_agent_pane_and_forgets_it(tmp_path, monkeypatch):
+    fake = FakeTmux()
+    _install(monkeypatch, fake)
+    cfg = cfg_for(tmp_path)
+    stage.stage(cfg, 4)
+
+    result = stage.close_staged(cfg)
+
+    assert result["ok"] and result["action"] == "closed"
+    assert fake.named("kill-pane") == [("kill-pane", "-t", "%4")]
+    assert not fake.named("kill-window")
+    assert stage.current(cfg) is None
+
+
+def test_close_staged_keeps_the_record_when_tmux_refuses_and_does_nothing_without_one(tmp_path, monkeypatch):
+    fake = FakeTmux()
+    _install(monkeypatch, fake)
+    cfg = cfg_for(tmp_path)
+    assert stage.close_staged(cfg)["ok"] is False and not fake.named("kill-pane")
+    stage.stage(cfg, 4)
+    fake.refuse.add("kill-pane")
+
+    assert stage.close_staged(cfg)["ok"] is False
+    assert stage.current(cfg) is not None
+
+
+def test_close_staged_refuses_when_a_different_agent_is_staged_now(tmp_path, monkeypatch):
+    fake = FakeTmux()
+    _install(monkeypatch, fake)
+    cfg = cfg_for(tmp_path)
+    stage.stage(cfg, 4)                     # the agent beside the deck is %4 now
+
+    result = stage.close_staged(cfg, expected_pane_id="%9")   # the question was asked about %9
+
+    assert result["ok"] is False and result["action"] == "none"
+    assert "changed" in result["message"]
+    assert not fake.named("kill-pane")
+    assert stage.current(cfg).pane_id == "%4"
+
+
+def test_close_staged_closes_when_the_expected_pane_is_the_staged_one(tmp_path, monkeypatch):
+    fake = FakeTmux()
+    _install(monkeypatch, fake)
+    cfg = cfg_for(tmp_path)
+    stage.stage(cfg, 4)
+
+    result = stage.close_staged(cfg, expected_pane_id="%4")
+
+    assert result["ok"] and result["action"] == "closed"
+    assert fake.named("kill-pane") == [("kill-pane", "-t", "%4")]
+    assert stage.current(cfg) is None

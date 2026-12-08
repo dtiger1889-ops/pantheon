@@ -43,6 +43,45 @@ def test_the_real_trust_screen_is_a_trust_dialog_naming_the_folder():
     assert "Quick safety check" in d.text and "Yes, I trust this folder" in d.text
 
 
+ADD_DIR = (FIXTURES / "add_dir_2.1.327.txt").read_text(encoding="utf-8")
+
+
+def test_the_real_add_dir_screen_names_its_folder_and_is_not_trust():
+    """Captured from Claude Code 2.1.327 on 2026-11-18 (`--add-dir` on an untrusted temp folder)."""
+    d = dialogs.detect(ADD_DIR, project="ignored")
+    assert d is not None and d.kind == "add_dir" and not d.is_trust
+    assert d.folder == "C:\\msys64\\tmp\\adddir_untrusted_probe"
+    assert d.reason == "asking whether to add the folder adddir_untrusted_probe"
+    assert d.yes_option == "yes, add it" and not d.auto_answer
+    opts, sel = dialogs._options(dialogs.dialog_region(ADD_DIR))
+    assert opts == ["no, exit", "yes, add it"] and sel == 0
+
+
+def test_add_dir_is_auto_answered_only_for_a_folder_pantheon_listed_as_its_own():
+    d = dialogs.detect(ADD_DIR)
+    assert not dialogs.may_auto_answer(d)
+    assert not dialogs.may_auto_answer(d, ["C:/msys64/tmp/somewhere_else"])
+    # Same folder in another spelling (forward slashes, other case, trailing slash) counts.
+    assert dialogs.may_auto_answer(d, ["c:/MSYS64/tmp/adddir_untrusted_probe/"])
+    assert dialogs.may_auto_answer(dialogs.detect(TRUST))       # folder trust is unchanged
+
+
+def test_a_folder_wider_than_the_pane_is_joined_back_together():
+    wrapped = ADD_DIR.replace(" C:\\msys64\\tmp\\adddir_untrusted_probe",
+                              " C:\\msys64\\tmp\\adddir_un\n trusted_probe")
+    assert dialogs.detect(wrapped).folder == "C:\\msys64\\tmp\\adddir_untrusted_probe"
+
+
+def test_a_folder_wrapped_at_a_space_still_matches_its_own_folder():
+    """Audit 2026-11-18 finding 1: joining wrapped lines drops the space at the break."""
+    screen = ADD_DIR.replace(" C:\\msys64\\tmp\\adddir_untrusted_probe",
+                             " D:\\Data\\My\n Files\\agent\\memory")
+    d = dialogs.detect(screen)
+    assert d.folder == "D:\\Data\\MyFiles\\agent\\memory"
+    assert dialogs.may_auto_answer(d, ["D:/Data/My Files/agent/memory"])
+    assert not dialogs.may_auto_answer(d, ["D:/Data/My Files/agent/other"])
+
+
 def test_the_real_mcp_screen_is_surfaced_not_auto_answered():
     d = dialogs.detect(MCP, project="loom-os")
     assert d is not None and d.kind == "mcp_server"

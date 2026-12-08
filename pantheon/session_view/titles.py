@@ -18,6 +18,7 @@ Order of preference, checked against real transcripts on this box:
 """
 from __future__ import annotations
 
+import functools
 import html
 import re
 from typing import Optional
@@ -87,13 +88,32 @@ _MD_ESCAPE = re.compile(r"\\([_*\[\]()#>`~-])")
 _TAG = re.compile(r"</?[A-Za-z][\w:-]*(?:\s[^>]*)?>")
 # Worker / dispatch briefs open with a label or a constraint sentence the model wrote, not the
 # subject: `User asks 2026-09-26: Dispatch an agent...`, `Read-only research for a spec, no
-# edits. Research official Reddit API access...`.
-_LEAD_LABEL = re.compile(
-    r"^(?:(?:the\s+)?(?:user|the user)\s+(?:asks?|asked|request(?:s|ed)?|says|said|wants)"
-    r"(?:\s*,?\s*\d{4}-\d{2}-\d{2})?|request(?:\s*,?\s*\d{4}-\d{2}-\d{2})?|task|context|goal|brief)"
-    r"\s*:\s*",
-    re.I,
+# edits. Research official Reddit API access...`. The asker is "user" or the deck owner's name
+# (`[owner] name` in pantheon.toml), never any word: "Pytest says: 3 tests fail" keeps its subject.
+_LEAD_LABEL_SHAPE = (
+    r"^(?:(?:the\s+)?(?:{askers})\s+(?:asks?|asked|request(?:s|ed)?|says|said|wants)"
+    r"(?:\s*,?\s*\d{{4}}-\d{{2}}-\d{{2}})?|request(?:\s*,?\s*\d{{4}}-\d{{2}}-\d{{2}})?|task|context|goal|brief)"
+    r"\s*:\s*"
 )
+_lead_label_cache: dict[str, re.Pattern] = {}
+
+
+@functools.lru_cache(maxsize=1)
+def _owner_name() -> str:
+    """The deck owner's name from pantheon.toml (read once); empty when it cannot be read."""
+    try:
+        from pantheon import config as config_mod
+        return config_mod.load().owner_settings().name or ""
+    except Exception:
+        return ""
+
+
+def _lead_label(owner: Optional[str] = None) -> re.Pattern:
+    name = re.sub(r"^the\s+", "", (_owner_name() if owner is None else owner).strip(), flags=re.I)
+    if name not in _lead_label_cache:
+        askers = ["user"] + ([re.escape(name).replace(r"\ ", r"\s+")] if name else [])
+        _lead_label_cache[name] = re.compile(_LEAD_LABEL_SHAPE.format(askers="|".join(askers)), re.I)
+    return _lead_label_cache[name]
 _CONSTRAINT_SENTENCE = re.compile(
     r"^(?:read-only|read only|no edits|do not|don't|you are|you're|your worktree|important|"
     r"note|context|background)\b[^.!?\n]*[.!?\n]\s+",
@@ -140,11 +160,12 @@ def clip(text: str, limit: int = TITLE_CHARS) -> str:
     return cut.rstrip(" ,.;:-–—") + "…"
 
 
-def strip_preamble(text: str) -> str:
+def strip_preamble(text: str, owner: Optional[str] = None) -> str:
     """Drop a brief's opening label / constraint sentence when real words follow it."""
+    label = _lead_label(owner)
     for _ in range(3):
         before = text
-        text = _LEAD_LABEL.sub("", text, count=1)
+        text = label.sub("", text, count=1)
         m = _CONSTRAINT_SENTENCE.match(text)
         if m and len(text) > m.end() + 8:
             text = text[m.end():]

@@ -34,10 +34,15 @@ def test_briefing_fills_every_placeholder_from_the_row(tmp_path):
     assert 'working the Sprint "Rebuild the photo archive index" for project hiking_log_v2' in text
     assert "tier soon, effort moderate, est_context small, status open" in text
     assert "try the old script first" in text
-    assert "Note on the row: none." in text
+    assert "The user's note on the row: none." in text
     assert "[[Workshop notes index]]" in text and cfg.vault in text
     assert "Do NOT edit the Sprint row file" in text
     assert "{" not in text and "}" not in text          # nothing left unfilled
+
+
+def test_briefing_names_the_owner_from_the_owner_setting(tmp_path):
+    cfg = config_mod.Config(projects_root=str(tmp_path), vault=str(tmp_path), owner={"name": "alex"})
+    assert "Alex's note on the row: none." in briefing.build(row_for(), cfg)
 
 
 def test_briefing_file_lands_in_state_dispatch_and_types_as_one_line(tmp_path):

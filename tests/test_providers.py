@@ -537,6 +537,56 @@ def test_claude_launch_stops_at_a_new_mcp_server_question_and_leaves_it_to_the_u
     assert "hello" not in _typed(fake)
 
 
+ADD_DIR_SCREEN = (DIALOGS / "add_dir_2.1.327.txt").read_text(encoding="utf-8")
+
+
+class AddDirTmux(DialogTmux):
+    """The 2.1.327 add-dir question: Down moves onto "Yes, add it", Enter there -> the prompt."""
+
+    def run(self, *args, tmux=None, check=False):
+        if args[0] == "capture-pane":
+            self.shown = True
+        if (self.shown and args[0] == "send-keys" and "-l" not in args
+                and args[-1] in ("Down", "Up", "Enter", "Escape")):
+            self.keys.append(args[-1])
+            screen = self.screens[0]
+            if args[-1] == "Down":
+                screen = screen.replace(" > No, exit", "   No, exit").replace(
+                    "   Yes, add it", " > Yes, add it")
+            elif args[-1] == "Enter" and " > Yes, add it" in screen:
+                screen = "────\n│ > \n────\n"
+            self.screens = [screen]
+        return FakeTmux.run(self, *args, tmux=tmux, check=check)
+
+
+def test_claude_launch_answers_add_dir_for_its_own_folder_in_any_spelling(tmp_path, monkeypatch):
+    """2026-11-18: Claude Code 2.1.326+ asks about every `--add-dir` folder with no trust record;
+    the Assistant's memory folder is Pantheon's own, so the launch says yes (Down, Enter)."""
+    cfg = cfg_for(tmp_path)
+    fake = AddDirTmux(ADD_DIR_SCREEN)
+    monkeypatch.setattr(tmuxctl, "run", fake.run)
+    own = "C:/msys64/tmp/adddir_untrusted_probe"
+    result = claude_mod.ClaudeProvider(cfg, sleep=lambda s: None).launch(
+        "C:/p", "", True, options={"add_dirs": [own], "own_add_dirs": [own]})
+    assert result.ok, result.message
+    assert fake.keys == ["Down", "Enter"] and "Escape" not in fake.keys
+
+
+def test_claude_launch_leaves_add_dir_for_any_other_folder_to_the_user(tmp_path, monkeypatch):
+    cfg = cfg_for(tmp_path)
+    fake = AddDirTmux(ADD_DIR_SCREEN)
+    monkeypatch.setattr(tmuxctl, "run", fake.run)
+    result = claude_mod.ClaudeProvider(cfg, sleep=lambda s: None).launch(
+        "C:/p", "", True, options={"add_dirs": ["C:/msys64/tmp/adddir_untrusted_probe"]})
+    assert result.ok is False and "asking whether to add the folder adddir_untrusted_probe" in result.message
+    assert fake.keys == []
+
+
+def test_add_dir_folders_go_on_the_command_line_in_one_spelling():
+    cmd = claude_mod.claude_command("claude", {"add_dirs": ["C:\\Users\\x\\AppData\\Local/Claude-Data/m"]})
+    assert '--add-dir "C:/Users/x/AppData/Local/Claude-Data/m"' in cmd
+
+
 def test_claude_launch_says_so_when_the_trust_answer_does_not_take(tmp_path, monkeypatch):
     cfg = cfg_for(tmp_path)
     fake = DialogTmux(TRUST_SCREEN, stuck=True)

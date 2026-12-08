@@ -87,12 +87,31 @@ To feed THE PIT and the Budget card, register these in `~/.claude/settings.json`
 
 ## Usage
 
-```
+### Find your way around
+
+- Press `F1` for the deck, `F2` for the task queue, or `F3` for usage. These keys work from any tmux window without a key prefix.
+- Press `F4` for Notes. The window opens if it is not already there.
+- On the deck, press `n` to start a session or `A` to open the Assistant.
+- Press `?` on the deck for its controls. From an MSYS2 shell, `bin/pantheon --keys` lists controls for the other screens too.
+- Press `F12` to return to the deck from an agent window. If that key clashes with your terminal, change `back_to_deck` under `[keys]` in `pantheon.toml`.
+
+### Close a window or refresh the deck
+
+On the deck, `q` asks before closing that deck window. Your agents keep running. To close an agent window, use `F8` and answer the confirmation. Closing an agent window ends what is running there.
+
+From an MSYS2 shell connected to the running deck:
+
+```sh
 bin/pantheon              # start or attach the deck
-bin/pantheon --keys       # list every key
-bin/pantheon --restart    # restart the deck windows; agent sessions keep running
-bin/pantheon --restart --all   # restart everything once every agent is between turns, then resume them
+bin/pantheon --keys       # list the controls
+bin/pantheon --restart    # refresh the deck and supporting windows
 ```
+
+A normal restart refreshes Deck, Queue and Budget, plus Notes if it is open and the voice endpoint if enabled. Agent windows stay running. An agent shown beside the deck is moved back to its own window first.
+
+A full restart, `bin/pantheon --restart --all`, interrupts the running environment. It waits for Claude sessions to be between turns, saves their conversations, ends the tmux sessions and reopens the saved Claude sessions. It also parks running Codex jobs. Use it only when you have agreed to that interruption. Waiting for an idle prompt is not permission to end someone's session.
+
+### Other tools
 
 `bin/pantheon-delegate "<task>"` lets a Codex session hand a task to a Claude worker. With the deck running, the worker opens as a new deck window; without it, the task goes to a fallback command you supply, named by the `PANTHEON_DELEGATE_FALLBACK` environment variable (`pantheon/dispatch/delegate.py` describes the arguments it receives).
 

@@ -3,8 +3,11 @@ and stop at the end of each test; the Assistant is always a fake port, so nothin
 from __future__ import annotations
 
 import http.client
+import http.server
 import json
+import os
 import socket
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -212,6 +215,27 @@ def test_wrong_token_is_refused(serve):
     assert port.delivered == []
 
 
+def test_a_refusal_sent_before_the_body_arrives_still_reaches_the_caller(serve):
+    # The 401 goes out before the body is read. Closing with the body still unread reset the
+    # connection, so the caller saw a dropped connection instead of the 401 (the flake in
+    # test_wrong_token_is_refused, forced here by sending the body a moment later).
+    port = FakePort()
+    p, _ = serve(port)
+    body = json.dumps(_chat()).encode()
+    head = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong-token-0123456789\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+    for _ in range(5):
+        with socket.create_connection(("127.0.0.1", p), timeout=10) as s:
+            s.sendall(head)
+            time.sleep(0.05)
+            s.sendall(body)
+            data = b""
+            while chunk := s.recv(4096):
+                data += chunk
+        assert data.startswith(b"HTTP/1.0 401")
+    assert port.delivered == []
+
+
 def test_a_caller_outside_the_allowlist_gets_no_answer(serve):
     port = FakePort()
     p, _ = serve(port, allow=["192.168.0.0/16"])      # 127.0.0.1 is not in it
@@ -275,8 +299,7 @@ def test_happy_path_types_the_last_user_message_and_returns_the_reply(serve):
     status, ctype, body = _request(p, body=_chat())
     assert status == 200 and ctype.startswith("application/json")
     assert _content(body) == "Dentist at 3, nothing else."
-    assert port.delivered == ["(said out loud to a voice puck; answer in a few short spoken sentences) "
-                              "what is on today?"]
+    assert port.delivered == ["[voice] what is on today?"]
 
 
 def test_streaming_request_gets_one_chunk_and_done(serve):
@@ -397,6 +420,37 @@ def test_speakable_drops_markdown_and_cuts_at_a_sentence():
     assert out.split(ve.SAY_REST)[0].rstrip().endswith(".")
 
 
+def test_speakable_speaks_only_the_first_paragraph():
+    two = "Dentist at 3 tomorrow.\n\nFull list:\n- gym\n- groceries"
+    assert ve.speakable(two, 500) == "Dentist at 3 tomorrow."
+    assert ve.speakable("One paragraph\nover two lines.", 500) == "One paragraph over two lines."
+
+
+def test_the_assistants_prompt_teaches_spoken_turns(tmp_path):
+    from pantheon import assistant
+    text = assistant.write_memory_prompt(tmp_path / "mem", str(tmp_path / "st")).read_text(encoding="utf-8")
+    assert "Spoken turns." in text and "only its first paragraph is spoken" in text
+    assert "refused by voice" in text and "needs the Claude app" in text
+
+
+def test_speakable_cut_keeps_the_closing_question():
+    long = " ".join(f"Sentence number {i} is here." for i in range(50)) + " Shall I open it?"
+    out = ve.speakable(long, 150)
+    assert out.endswith("Shall I open it?") and ve.SAY_REST in out
+    assert out.index(ve.SAY_REST) < out.index("Shall I open it?")
+    assert ve.asks_back(out)
+
+
+def test_speakable_cut_keeps_a_long_closing_question():
+    question = "Should I " + " ".join(f"open project number {i}" for i in range(12)) + "?"
+    for text in (question, "Here is the answer. " * 20 + question):
+        out = ve.speakable(text, 150)
+        assert len(out) <= 150 and out.endswith("?") and ve.asks_back(out), out
+    mid = "Done. " * 40 + "Do you want the long version of that list read out?"
+    out = ve.speakable(mid, 60)
+    assert out == "Do you want the long version of that list read out?"
+
+
 # --------------------------------------------------------------------------- which puck, and where it answers
 
 ROUTES = {"PuckA": "pc", "PuckB": "media_player.hall_speaker"}
@@ -418,7 +472,45 @@ def test_the_origin_line_names_the_room_and_puck():
 def test_the_assistant_is_told_which_puck_heard_it(tmp_path):
     port = FakePort()
     _voice(tmp_path, port).answer("hi", ("Bedroom", "PuckB"))
-    assert port.delivered == ["(said out loud to the PuckB puck in the Bedroom; answer in a few short spoken sentences) hi"]
+    assert port.delivered == ["[voice · Bedroom (PuckB)] hi"]
+
+
+def test_the_tag_without_a_usable_line_is_plain_voice(tmp_path):
+    port = FakePort()
+    _voice(tmp_path, port).answer("hi")
+    assert port.delivered == ["[voice] hi"]
+    assert ve.voice_tag(("", "PuckA")) == "[voice · PuckA]"
+
+
+def test_garbage_in_the_origin_line_gives_no_room_or_puck():
+    for line in ("pantheon-voice room={{ area_name(llm_context.device_id) }} puck={{ device_name(x) }}",
+                 "pantheon-voice room=[voice] puck=<b>x</b>"):
+        assert ve.voice_origin(_with_origin(line=line)["messages"]) == ("", "")
+    assert ve.voice_origin([{"role": "system", "content": "pantheon-voice room= puck="}]) == ("", "")
+
+
+def test_a_follow_up_to_a_question_is_marked_reply(tmp_path):
+    port = FakePort(states=[("done", "Which one do you mean?")])
+    v = _voice(tmp_path, port)
+    origin = ("Bedroom", "PuckA")
+    v.answer("open a session", origin, conv_id="c1")
+    port.states = [("done", "Done.")]
+    v.answer("the pantheon one", origin, conv_id="c1")
+    port.states = [("done", "Fine.")]
+    v.answer("what time is it", origin, conv_id="c1")        # the last reply was flat: no marker
+    assert port.delivered == ["[voice · Bedroom (PuckA)] open a session",
+                              "[voice · Bedroom (PuckA) · reply] the pantheon one",
+                              "[voice · Bedroom (PuckA)] what time is it"]
+
+
+def test_reply_marker_needs_the_same_conversation_and_the_window(tmp_path):
+    port = FakePort(states=[("done", "Which one?")])
+    v = _voice(tmp_path, port)
+    v.answer("one", ("", ""), conv_id="c1")
+    assert not v.is_reply("c2") and not v.is_reply("")
+    assert v.is_reply("c1")
+    v.clock.t += ve.REPLY_WINDOW_SECONDS + 1
+    assert not v.is_reply("c1")
 
 
 def test_speak_on_rejects_anything_but_pc_puck_or_a_media_player(tmp_path):
@@ -533,8 +625,8 @@ class FakePlayer:
     """Stands in for `voice_say.ps1`: writes the given stage words to its -StatusFile, then exits
     (or keeps running when `exits` is False)."""
 
-    def __init__(self, stages, exits=True):
-        self.stages, self.exits, self.calls = stages, exits, []
+    def __init__(self, stages, exits=True, code=0):
+        self.stages, self.exits, self.code, self.calls = stages, exits, code, []
 
     def __call__(self, args, **kw):
         self.calls.append(args)
@@ -544,8 +636,20 @@ class FakePlayer:
         if self.stages:
             with open(status, "a", encoding="utf-8") as f:
                 f.write("\n".join(self.stages) + "\n")
-        exits = self.exits
-        return type("Proc", (), {"poll": lambda self: 0 if exits else None})()
+        exits, code = self.exits, self.code
+        return type("Proc", (), {"poll": lambda self: code if exits else None,
+                                 "wait": lambda self, timeout=None: code})()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_sweep(monkeypatch):
+    """No test here starts the real sweep through the endpoint; the ones that check it record it."""
+    swept = []
+    monkeypatch.setattr(ve, "sweep_players", lambda *a, **k: swept.append(True) or True)
+    return swept
+
+
+REAL_SWEEP = ve.sweep_players
 
 
 def _say(tmp_path, player, until="playing", preempt=True):
@@ -636,3 +740,222 @@ def test_a_question_waits_for_the_sound_to_finish(tmp_path):
     assert _say(tmp_path, FakePlayer(["playing"], exits=False), until="done")[0] == "playing"  # at the cap
     assert _say(tmp_path, FakePlayer(["playing", "fail"]), until="done")[0] == ""
     assert not list((tmp_path / "spool").glob("*.status"))                       # status files cleaned up
+
+
+# --------------------------------------------------------------------------- players that die
+
+
+def _until(cond, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return bool(cond())
+
+
+def test_a_pc_player_that_dies_before_its_cleanup_is_swept_at_once(tmp_path, _no_real_sweep):
+    settings = ve.Settings.from_config(_cfg(tmp_path))
+
+    def say(target, player, watch=ve.watch_player):
+        clock = Clock()
+        return ve.say_elsewhere(target, "w", settings, tmp_path / "spool", popen=player, clock=clock,
+                                sleep=clock.sleep, watch=watch)
+    say("pc", FakePlayer(["playing", "done"]))                      # ended normally: its own cleanup ran
+    assert _no_real_sweep == []
+    say("pc", FakePlayer(["playing"], code=-9))                     # killed mid-answer
+    assert len(_no_real_sweep) == 1
+    say("pc", FakePlayer([], code=1))                               # crashed (or Task Manager's exit code)
+    assert len(_no_real_sweep) == 2
+    say("media_player.hall_speaker", FakePlayer(["playing"], code=-9))   # nothing of it is on this PC
+    assert len(_no_real_sweep) == 2
+    say("pc", FakePlayer(["playing"], code=-9), watch=ve._watch_in_background)   # the endpoint's own way
+    assert _until(lambda: len(_no_real_sweep) == 3, 5)
+
+
+def test_the_status_file_is_there_before_the_player_starts(tmp_path):
+    # An answer that stops a status line before its first word writes "skip" only into a status
+    # file that exists, so the endpoint waiting on that status line stays quiet.
+    seen, player = [], FakePlayer(["skip"])
+
+    def popen(args, **kw):
+        seen.append(os.path.exists(args[args.index("-StatusFile") + 1]))
+        return player(args, **kw)
+    clock = Clock()
+    state = ve.say_elsewhere("media_player.hall_speaker", "w", ve.Settings.from_config(_cfg(tmp_path)),
+                             tmp_path / "spool", preempt=False, popen=popen, clock=clock, sleep=clock.sleep)
+    assert state == "skip" and seen == [True]
+    assert not list((tmp_path / "spool").glob("*.status"))
+
+
+def test_a_player_still_running_past_every_deadline_is_left_alone(_no_real_sweep):
+    class Stuck:
+        def wait(self, timeout=None):
+            raise ve.subprocess.TimeoutExpired("voice_say.ps1", timeout)
+    ve.watch_player(Stuck())
+    assert _no_real_sweep == []
+
+
+def test_the_sweep_runs_the_player_script_in_sweep_mode():
+    seen = {}
+
+    class Proc:
+        def wait(self, timeout=None):
+            seen["timeout"] = timeout
+            return 0
+
+    def popen(args, **kw):
+        seen["args"] = args
+        return Proc()
+    assert REAL_SWEEP(popen=popen) is True
+    args = seen["args"]
+    assert args[args.index("-Target") + 1] == "pc" and "-Sweep" in args and "-TextFile" not in args
+    assert seen["timeout"] == ve.SWEEP_WAIT_SECONDS
+
+    def broken(args, **kw):
+        raise OSError("no powershell")
+    assert REAL_SWEEP(popen=broken) is False
+
+
+def test_the_endpoint_sweeps_once_at_start_when_answers_play_on_this_pc(tmp_path, monkeypatch, _no_real_sweep):
+    monkeypatch.delenv("PANTHEON_ASSISTANT", raising=False)
+    token_file = tmp_path / "voice_token"
+    token_file.write_text(TOKEN + "\n", encoding="utf-8")
+
+    class Server:
+        server_address = ("127.0.0.1", 1)
+
+        def serve_forever(self):
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            pass
+    monkeypatch.setattr(ve, "make_server", lambda *a, **k: Server())
+    for speak_on, sweeps in (({"PuckA": "puck"}, 0), ({"PuckA": "pc"}, 1)):
+        cfg = config_mod.Config(state_dir=str(tmp_path), voice={"enabled": True, "token_file": str(token_file),
+                                                                "speak_on": speak_on})
+        monkeypatch.setattr(config_mod, "load", lambda: cfg)
+        assert ve.main([]) == 0
+        assert _until(lambda: len(_no_real_sweep) == sweeps, 5) and len(_no_real_sweep) == sweeps
+
+
+# The real bin/voice_say.ps1, with TEMP in the test folder, a fake Home Assistant on localhost, a
+# made-up token and -SystemVolume 0: no sound, no call to Home Assistant, the speakers untouched.
+PS_EXE = next((p for p in (ve.POWERSHELL, "/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+               if os.path.exists(p)), None)
+needs_powershell = pytest.mark.skipif(PS_EXE is None, reason="runs bin/voice_say.ps1 in Windows PowerShell")
+
+
+def _player(temp, *args):
+    env = dict(os.environ, TEMP=ve._windows_path(temp), TMP=ve._windows_path(temp))
+    return subprocess.Popen([PS_EXE, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                             ve._windows_path(ve.SAY_SCRIPT), *args],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+
+
+class _StallingHA(http.server.BaseHTTPRequestHandler):
+    """Takes each request and holds it until `release`, then fails it: a player waits here,
+    registered and fetching its audio, for as long as the test needs."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.hits.append(self.path)
+        self.server.release.wait(30)
+        try:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except OSError:
+            pass
+
+    def log_message(self, *a):
+        return
+
+
+@needs_powershell
+def test_a_status_line_and_an_answer_never_play_over_each_other_on_the_pc(tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    maker = tmp_path / "make_token.ps1"
+    maker.write_text("param([string]$Out)\nConvertTo-SecureString 'not-a-real-token' -AsPlainText -Force | "
+                     "Export-Clixml -LiteralPath $Out\n", encoding="utf-8")
+    token = tmp_path / "token.clixml"
+    subprocess.run([PS_EXE, "-NoProfile", "-NonInteractive", "-File", ve._windows_path(maker),
+                    "-Out", ve._windows_path(token)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    assert token.exists()
+    ha = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallingHA)
+    ha.daemon_threads, ha.hits, ha.release = True, [], threading.Event()
+    threading.Thread(target=ha.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    common = ["-Target", "pc", "-HaBaseUrl", f"http://127.0.0.1:{ha.server_address[1]}",
+              "-HaTokenStore", ve._windows_path(token), "-SystemVolume", "0"]
+    pid_file, procs = temp / "pantheon_voice_say.pid", []
+
+    def start(name, *extra):
+        words, status = tmp_path / f"{name}.txt", tmp_path / f"{name}.status"
+        words.write_text("words", encoding="utf-8")
+        status.write_text("", encoding="utf-8")        # as say_elsewhere does before it starts a player
+        procs.append(_player(temp, *common, "-TextFile", ve._windows_path(words),
+                             "-StatusFile", ve._windows_path(status), *extra))
+        return procs[-1], status
+    try:
+        # A status line gets the lock first and registers, then sits fetching its audio.
+        status1, status1_file = start("status1", "-NoPreempt")
+        assert _until(lambda: len(ha.hits) == 1, 60)
+        lines = pid_file.read_text().splitlines()
+        assert lines[0].endswith(" status") and lines[1] == ve._windows_path(status1_file)
+        # The answer stops it, and tells its endpoint it was left out, before fetching its own.
+        answer, answer_file = start("answer")
+        assert _until(lambda: len(ha.hits) == 2, 60)
+        assert status1.wait(30) is not None
+        assert status1_file.read_text().split() == ["skip"]
+        assert pid_file.read_text().splitlines()[0].endswith(" answer")
+        # A status line while the answer is under way is left out and never fetches anything.
+        status2, status2_file = start("status2", "-NoPreempt")
+        assert status2.wait(60) == 0
+        assert status2_file.read_text().split() == ["skip"] and len(ha.hits) == 2
+        ha.release.set()
+        assert answer.wait(60) == 1 and answer_file.read_text().split() == ["fail"]
+        assert not pid_file.exists()
+    finally:
+        ha.release.set()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        ha.shutdown()
+        ha.server_close()
+
+
+@needs_powershell
+def test_the_sweep_clears_only_what_players_that_are_gone_left(tmp_path):
+    temp, fake_dir = tmp_path / "temp", tmp_path / "fake"
+    temp.mkdir()
+    fake_dir.mkdir()
+    fake, who = fake_dir / "voice_say.ps1", tmp_path / "who.txt"     # a live "player": its command line runs voice_say.ps1
+    fake.write_text('param([string]$Out)\n"$PID $((Get-Process -Id $PID).StartTime.Ticks)" | '
+                    "Out-File -LiteralPath $Out -Encoding ascii\nStart-Sleep -Seconds 60\n", encoding="utf-8")
+    live = subprocess.Popen([PS_EXE, "-NoProfile", "-NonInteractive", "-File", ve._windows_path(fake),
+                             "-Out", ve._windows_path(who)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert _until(lambda: who.exists() and len(who.read_text().split()) == 2, 60)
+        live_pid, live_ticks = who.read_text().split()
+        gone = temp / "pantheon_voice_999999.mp3"      # not a multiple of 4: never a Windows process id
+        reused = temp / "pantheon_voice_4.mp3"         # alive (System), but not a player
+        kept = temp / f"pantheon_voice_{live_pid}.mp3"
+        for f in (gone, reused, kept):
+            f.write_bytes(b"audio")
+        speakers = temp / "pantheon_voice_speakers.json"
+        # A device id no real output has: the sweep can read nothing from it and so changes nothing.
+        speakers.write_text(json.dumps({"device": "{not-a-device}", "level": 0.2, "muted": True, "applied": 0.5,
+                                        "holders": [f"{live_pid} {live_ticks}"]}), encoding="ascii")
+        assert _player(temp, "-Target", "pc", "-Sweep").wait(60) == 0
+        assert not gone.exists() and not reused.exists() and kept.exists()
+        assert speakers.exists()                        # a live player still holds the speakers
+        live.kill()
+        live.wait(30)
+        assert _player(temp, "-Target", "pc", "-Sweep").wait(60) == 0
+        assert not kept.exists() and not speakers.exists()
+        assert "gone" in (temp / "pantheon_voice_say.log").read_text(encoding="utf-8-sig")
+    finally:
+        if live.poll() is None:
+            live.kill()

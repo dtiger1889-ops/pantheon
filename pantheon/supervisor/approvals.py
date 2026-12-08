@@ -163,7 +163,7 @@ class Approvals:
                                                   row.last_event_ts, row.last_action)
             if not req.cwd and row.cwd:
                 req = ap.Request(req.session_id, req.tool, req.tool_input, row.cwd, req.mode,
-                                 req.since, req.message, req.subagent)
+                                 req.since, req.message, req.subagent, agent_id=req.agent_id)
             tgt = target_for(row, windows, session)
             screen_prompt = None
             if tgt is not None and reads < self.max_reads and row.provider == "claude":

@@ -13,7 +13,7 @@ SPEC_DEFAULTS = {
     "warn_handles": 10000, "low_commit_percent": 90, "planned_restart": True,
     "planned_restart_handles": 20000, "planned_idle_minutes": 10, "handle_exe": "",
     "procdump_exe": "", "command_log": True, "server_log": False, "server_log_mb": 64, "freeze_log": True, "alerts": ["deck", "toast", "ntfy"],
-    "close_empty_minutes": 5,
+    "close_empty_minutes": 5, "detach_idle_view_minutes": 15,
 }
 
 

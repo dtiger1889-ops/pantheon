@@ -255,6 +255,30 @@ def test_the_adapter_tabs_split_by_owner_and_gate():
     assert len(rows) == 5
 
 
+def test_the_owner_setting_names_the_tag_and_the_tab(tmp_path):
+    """`[owner] name` decides which bracket tag is the owner's and what the tab is called; the
+    default tag is then just another project word."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "CHECKPOINT.md").write_text(  # public-clean: allow (the file the drill reads)
+        "## Open threads\n"
+        "- **Call the plumber [Alex] [low].** Before Friday.\n"
+        "- **Old tag [the user] [high].** Not Alex's.\n"
+        "- **Fix the build [agent] [high].** Red since Monday.\n",
+        encoding="utf-8")
+    cfg = config.Config(projects_root=str(tmp_path), owner={"name": "Alex"})
+    source = checkpoint_source.make(cfg, "proj")
+    tabs_by_name = {t.name: t for t in source.tabs()}
+    assert "Needs Alex" in tabs_by_name and "Needs the user" not in tabs_by_name
+    mine = [r.summary for r in source.rows() if tabs_by_name["Needs Alex"].filter(r)]
+    assert mine == ["Call the plumber"]
+    by_summary = {r.summary: r for r in source.rows()}
+    assert by_summary["Call the plumber"].extra["owner"] == "alex"
+    assert by_summary["Old tag"].extra["owner"] == "unknown"
+    # the pure parser takes the same name, in any case
+    assert [t.owner for t in parse_open_threads("## Open threads\n- **X [ALEX].**\n", "alex")] == ["alex"]
+
+
 def test_the_adapter_never_writes_the_checkpoint_file():
     path = FIXTURES / "project_with_threads" / "CHECKPOINT.md"
     before = path.read_bytes()

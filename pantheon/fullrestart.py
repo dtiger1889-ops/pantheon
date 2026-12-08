@@ -76,8 +76,10 @@ SETTLED = {AgentStatus.WAITING_INPUT, AgentStatus.BLOCKED_PERMISSION, AgentStatu
 # A session that has only reported its start (a fresh or just-resumed window at its prompt) is
 # folded as `working, session started` until it takes a turn; it is not mid-turn.
 JUST_STARTED = "session started"
-# Codex headless jobs still running: parked across the restart, not waited for.
-CODEX_RUNNING = {AgentStatus.RUNNING, AgentStatus.QUEUED, AgentStatus.WORKING, AgentStatus.UNKNOWN}
+# Codex headless jobs still running: parked across the restart, not waited for. A headless job
+# reports `running` once and `done` at the end, so a long one reads `quiet` while it still runs.
+CODEX_RUNNING = {AgentStatus.RUNNING, AgentStatus.QUEUED, AgentStatus.WORKING, AgentStatus.UNKNOWN,
+                 AgentStatus.QUIET}
 
 
 def _now_iso() -> str:

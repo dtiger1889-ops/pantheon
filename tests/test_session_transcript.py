@@ -127,28 +127,118 @@ def test_system_reminder_user_text_becomes_note():
 
 
 @pytest.mark.parametrize("name,input_,expected", [
-    ("Read", {"file_path": "C:/x/proj/CHECKPOINT.md"}, "Read CHECKPOINT.md"),
-    ("Edit", {"file_path": "C:/x/proj/foo.py"}, "Edit foo.py"),
-    ("Write", {"file_path": "/x/bar.txt"}, "Write bar.txt"),
-    ("Bash", {"command": "git status --short"}, "Bash git status --short"),
-    ("Grep", {"pattern": "TODO"}, "Grep TODO"),
-    ("Glob", {"pattern": "**/*.py"}, "Glob **/*.py"),
-    ("Agent", {"description": "fix the launcher"}, "Agent fix the launcher"),
-    ("Skill", {"skill": "checkpoint"}, "Skill checkpoint"),
-    ("WebFetch", {"url": "https://example.com/docs"}, "WebFetch example.com"),
-    ("mcp__airtable__list_bases", {"baseId": "app123"}, "airtable: list_bases app123"),
-    ("CustomToolXYZ", {"foo": "bar value"}, "CustomToolXYZ bar value"),
-    ("NoInput", {}, "NoInput"),
+    ("Read", {"file_path": "C:/x/proj/NOTES.md"}, "Reading NOTES.md"),
+    ("Edit", {"file_path": "C:/x/proj/foo.py"}, "Updating foo.py"),
+    ("Write", {"file_path": "/x/bar.txt"}, "Writing bar.txt"),
+    ("Bash", {"command": "git status --short"}, "Checking what has changed"),
+    ("Grep", {"pattern": "TODO"}, "Searching for 'TODO'"),
+    ("Grep", {"pattern": "chip_summary|CHIP_CHARS", "path": "C:/x/proj/tests"},
+     "Searching for 'chip_summary' or 'CHIP_CHARS' in tests"),
+    ("Glob", {"pattern": "**/*.py"}, "Finding files matching **/*.py"),
+    ("Agent", {"description": "fix the launcher"}, "Starting a helper: fix the launcher"),
+    ("Skill", {"skill": "checkpoint"}, "Using the checkpoint skill"),
+    ("WebFetch", {"url": "https://example.com/docs"}, "Reading a web page on example.com"),
+    ("WebSearch", {"query": "textual snapshot"}, "Searching the web for 'textual snapshot'"),
+    ("TodoWrite", {"todos": []}, "Updating its to-do list"),
+    ("mcp__airtable__list_bases", {"baseId": "app123"}, "Using airtable: list bases (app123)"),
+    ("CustomToolXYZ", {"foo": "bar value"}, "Using CustomToolXYZ (bar value)"),
+    ("NoInput", {}, "Using NoInput"),
 ])
 def test_chip_summary_table(name, input_, expected):
     assert transcript.chip_summary(name, input_) == expected
 
 
-def test_chip_summary_bash_truncates_to_sixty_chars():
-    long_cmd = "x" * 100
-    chip = transcript.chip_summary("Bash", {"command": long_cmd})
-    assert chip.startswith("Bash ")
-    assert len(chip) <= 72
+WARN = "▲"  # glyphs.UNICODE["attention"]
+
+
+@pytest.mark.parametrize("command,expected", [
+    # the first meaningful step names the chain; moving folders and env prefixes are not steps
+    ("cd app && npm test", "Running the tests (npm)"),
+    ("cd /c/p && FOO=1 .venv/bin/python -m pytest -q 2>&1 | tail -20", "Running the tests (pytest)"),
+    ("git add a.py b.py && git commit -m 'x' && git push", "Saving the work to git (+2 more steps)"),
+    ("sleep 5; git pull --ff-only", "Bringing in the latest shared work (+1 more step)"),
+    ("git -C /c/p log --oneline -3", "Looking back at saved work"),
+    ("echo '== one'; sed -n 1,40p pantheon/x.py", "Reading through a file's contents"),
+    ("cat NOTES.md", "Reading NOTES.md"),
+    ("grep -rn 'foo\\|bar' pantheon", "Searching for 'foo' or 'bar'"),
+    ("ls -la .claude/", "Listing files in .claude"),
+    ("mkdir -p build/out", "Creating folder out"),
+    ("pip install textual rich", "Installing textual, rich"),
+    ("python bin/make_public.py --check", "Running a script (make_public.py)"),
+    ("gh api repos/a/b/contents --jq '.[].name' | base64 -d", "Checking the project on GitHub"),
+    ("tmux capture-pane -p -t pantheon:3", "Reading what a terminal window shows"),
+    ("python -m json.tool x.json > pretty.json", "Running a Python tool (json.tool) (output saved to pretty.json)"),
+    ("cat > notes.txt <<'EOF'\nrm -rf /\nEOF", "Writing notes.txt"),
+    ("git commit -m \"$(cat <<'EOF'\nFix it\nEOF\n)\"", "Saving the work to git"),
+    ("git push origin --delete old-branch", "Deleting the online branch old-branch"),
+    ("chmod +x run.sh", "Changing who can open or change 'run.sh'"),
+    ("\"/c/msys64/usr/bin/bash.exe\" -c 'export PATH=/usr/bin:$PATH; cd /c/p && .venv/bin/python -m pytest -q'",
+     "Running the tests (pytest)"),
+    ("ssh -o BatchMode=yes localhost 'bin/pantheon --restart'", "Running pantheon"),
+    ("frobnicate --all", "Running frobnicate"),
+    # shapes seen in real transcripts
+    ("\"C:/msys64/usr/bin/bash.exe\" -lc \"echo PWD=\\$(pwd); echo \\\"x\\\"; head -3 a.txt 2>&1\"", "Reading a.txt"),
+    ("npx -y ccusage@latest blocks --json 2>&1 | head -c 300", "Running a helper tool (ccusage)"),
+    ("ls -la logs/run_history.jsonl", "Looking at run_history.jsonl"),
+    ("pacman -S --needed --noconfirm tmux", "Installing tmux"),
+    ("git add -A && git status --short && git check-ignore .venv", "Getting changes ready to save"),
+    ("case \"$P\" in *ok*) echo fine;; *) exit 1;; esac", "Showing a message"),
+    ("echo \"a > b\" | wc -l", "Counting what is in a file"),
+    ("timeout -k 10s 1800 python -m pytest -q", "Running the tests (pytest)"),
+    ("rmdir old_reports", "Removing the empty folder old_reports"),
+    ("for f in a b; do cat \"$f\"; done", "Looking at existing files"),
+    ("mkdir -p out && python x.py > \"$OUT/log.txt\"", "Creating folder out (+1 more step)"),
+    ("grep -nE '^- (Burn|At the desk)' NOTES.md","Searching for '^- (Burn|At the desk)'"),
+    # a guaranteed loss leads with the warning mark
+    ("rm -rf build", f"{WARN} Deleting 'build' and everything inside it"),
+    ("rm notes.txt", f"{WARN} Deleting 'notes.txt'"),
+    ("cd repo && git reset --hard HEAD~2", f"{WARN} Throwing away the last 2 saved commits and any unsaved edits"),
+    ("git reset --hard", f"{WARN} Throwing away every unsaved edit in the project"),
+    ("git push --force origin main", f"{WARN} Replacing the online copy of this work; older versions there are lost"),
+    ("git clean -fd", f"{WARN} Permanently deleting files git is not tracking"),
+    ("git checkout -- src/app.py", f"{WARN} Throwing away unsaved edits in app.py"),
+    ("psql -c 'DROP TABLE users'", f"{WARN} Permanently erasing stored data (table users)"),
+    ("sort data.txt > data.txt", f"{WARN} Emptying 'data.txt' before it is read, so what was in it is lost"),
+    ("git branch -D spike", f"{WARN} Deleting branch spike"),
+    ("find . -name '*.pyc' -delete", f"{WARN} Deleting matching files in this folder"),
+    ("bash -c 'rm -rf dist'",f"{WARN} Deleting 'dist' and everything inside it"),
+    ("Remove-Item -Recurse -Force C:/x/old", f"{WARN} Deleting 'old' and everything inside it"),
+    # no false alarms
+    ("git restore --staged a.py", "Taking a.py out of the next save"),
+    ("git checkout main", "Switching to main"),
+    ("git checkout feature/chips", "Switching to feature/chips"),
+    ("git branch -d merged-branch", "Deleting branch merged-branch"),
+    ("Remove-Item -Force C:/x/old.log", f"{WARN} Deleting 'old.log'"),
+    ("echo hi > /dev/null", "Showing a message"),
+])
+def test_chip_summary_shell_sentences(command, expected):
+    assert transcript.chip_summary("Bash", {"command": command}) == expected
+
+
+def test_chip_summary_powershell_uses_the_same_rules():
+    assert transcript.chip_summary("PowerShell", {"command": "Get-Content C:\\x\\NOTES.md -TotalCount 5"}) \
+        == "Reading NOTES.md"
+    # a variable is not a step, and a delete inside an `if { }` block is still seen
+    assert transcript.chip_summary("PowerShell", {
+        "command": "$p = \"C:\\Users\\x\\.venv\"; if (Test-Path $p) { Remove-Item -Recurse -Force $p }"}) \
+        == f"{WARN} Deleting a folder and everything inside it"
+    assert transcript.chip_summary("PowerShell", {
+        "command": "foreach ($d in $dirs) { Get-ChildItem C:\\x\\logs }"}) == "Listing files in logs"
+    assert transcript.chip_summary("PowerShell", {
+        "command": "switch ($n) { 0 { Get-Content a.txt } default { [math]::Round(2.5) } }"}) == "Reading a.txt"
+
+
+def test_chip_summary_subshell_parentheses_do_not_hide_the_step():
+    assert transcript.chip_summary("Bash", {"command": "(cd app && pytest)"}) == "Running the tests (pytest)"
+
+
+def test_chip_summary_stays_within_chip_chars():
+    from pantheon.session_view.models import CHIP_CHARS
+    for name, input_ in (("Bash", {"command": "x" * 100}), ("Grep", {"pattern": "y" * 200}),
+                         ("Bash", {"command": "rm -rf " + "z" * 200})):
+        chip = transcript.chip_summary(name, input_)
+        assert len(chip) <= CHIP_CHARS
+    assert transcript.chip_summary("Bash", {"command": ""}) == "Running an empty command"
 
 
 def test_update_after_append_matches_fresh_load(tmp_path):

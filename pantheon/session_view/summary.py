@@ -44,8 +44,12 @@ def activity_detail(conv: Optional[m.Conversation]) -> str:
         return ""
     last = conv.items[-1]
     if last.kind == m.TOOL and last.tool is not None:
-        verb = "" if last.tool.done else "running "
-        return verb + (last.tool.summary or last.tool.name or "a tool")
+        chip = last.tool.summary or last.tool.name or "a tool"
+        # A plain-sentence chip (`Reading x.py`, `▲ Deleting 'build'`) already says it is under way.
+        first = chip.split(" ", 1)[0]
+        says_itself = first.endswith("ing") or not first[:1].isalnum()
+        verb = "" if last.tool.done or says_itself else "running "
+        return verb + chip
     if last.kind == m.THINKING:
         return "thinking"
     return ""

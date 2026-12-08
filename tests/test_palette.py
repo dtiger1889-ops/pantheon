@@ -31,6 +31,17 @@ def test_preset_names_match_appearance_theme_choices():
     assert set(palette.PRESET_NAMES) == set(theme_mod.THEME_FACTORIES.keys())
 
 
+def test_a_saved_preset_is_a_theme_startup_can_register(toml_copy):
+    # What Settings writes must be a name `theme.apply` knows, or restart would skip it.
+    from textual.app import App
+
+    for name in palette.PRESET_NAMES:
+        palette.apply_preset(toml_copy, name)
+        app = App()
+        theme_mod.apply(app, config_mod.load(toml_copy))
+        assert app.theme == name
+
+
 # ---- apply_preset --------------------------------------------------------------------------
 
 def test_apply_preset_writes_valid_theme_tokens(toml_copy):

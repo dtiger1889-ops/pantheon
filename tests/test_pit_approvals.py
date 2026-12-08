@@ -169,6 +169,54 @@ def test_pending_follows_the_hook_then_the_notification_then_clears():
     assert "s" not in ap.pending(evs)
 
 
+def test_one_helpers_finished_tool_never_clears_anothers_request():
+    """Two helper agents in one session: B finishing a Bash call says nothing about A's Bash
+    prompt. Only A's own event (or, for the main agent's prompt, the main agent's) closes it."""
+    from pantheon.models import Event
+
+    def tool_event(name, tool, agent, ago):
+        return Event.from_dict({"ts": iso(ago), "source": "claude", "event": name, "session_id": "s",
+                                "tool_name": tool, "agent_id": agent})
+
+    a_asks = request_event("s", "%0", "Bash", {"command": PROBE_CMD}, ago=20)
+    a_asks["agent_id"] = "agent-a"
+    evs = [Event.from_dict(start_event("s", "%0", ago=30)), Event.from_dict(a_asks),
+           Event.from_dict(notification_event("s", "%0", ago=18)),
+           tool_event("PostToolUse", "Bash", "agent-b", 10),
+           tool_event("PreToolUse", "Bash", "agent-b", 9),
+           tool_event("PostToolUseFailure", "Bash", "agent-b", 8)]
+    req = ap.pending(evs).get("s")
+    assert req is not None and req.subagent and req.agent_id == "agent-a"
+    evs.append(tool_event("PostToolUse", "Bash", None, 7))     # no agent id: not A's event
+    assert "s" in ap.pending(evs)
+    evs.append(tool_event("PostToolUse", "Bash", "agent-a", 6))
+    assert "s" not in ap.pending(evs)
+
+    # The main agent's prompt: a helper's event leaves it; the main agent's own closes it.
+    main = [Event.from_dict(start_event("m", "%0", ago=30)),
+            Event.from_dict(request_event("m", "%0", "Bash", {"command": PROBE_CMD}, ago=20))]
+    main.append(Event.from_dict({"ts": iso(10), "event": "PostToolUse", "session_id": "m",
+                                 "tool_name": "Bash", "agent_id": "agent-b"}))
+    assert ap.pending(main)["m"].agent_id == ""
+    main.append(Event.from_dict({"ts": iso(5), "event": "PostToolUse", "session_id": "m",
+                                 "tool_name": "Bash"}))
+    assert "m" not in ap.pending(main)
+
+
+def test_a_prompt_known_only_from_a_notification_clears_on_any_agents_same_tool_event():   # fix F
+    """Notification events never carry an agent id (none in the real event logs), so whose
+    prompt it is stays unknown, and the same-tool event that ends it clears it as before."""
+    from pantheon.models import Event
+    evs = [Event.from_dict(start_event("s", "%0", ago=30)),
+           Event.from_dict({**notification_event("s", "%0", ago=20),
+                            "message": "Claude needs your permission to use Bash"})]
+    req = ap.pending(evs)["s"]
+    assert req.tool == "Bash" and req.agent_id is None
+    evs.append(Event.from_dict({"ts": iso(10), "event": "PostToolUse", "session_id": "s",
+                                "tool_name": "Bash", "agent_id": "agent-a"}))
+    assert "s" not in ap.pending(evs)
+
+
 @pytest.mark.parametrize("tool,ti,word", [
     ("Bash", {"command": "git push origin main"}, "publish"),
     ("Bash", {"command": "rm -rf build"}, "delete"),
@@ -217,6 +265,259 @@ def test_11_every_line_fits_80_and_ascii_mode_is_pure_ascii():
 def test_a_cut_line_says_how_much_is_hidden_and_hides_nothing_else():
     text, cut = ap.clip("x" * 100, 80)
     assert len(text) == 80 and text.endswith(f"… +{cut}") and text.count("x") + cut == 100
+
+
+# --------------------------------------------------------------------------- is it the same prompt?
+# `matches` decides whether `a` may type "yes": it must never say yes to a command other than the
+# one the deck showed. The real dialog draws a long command whole, wrapped over several lines
+# (`bash_long_2.1.283.txt`), with Claude's description of it on the line below.
+
+PROBE_DESC = "Write probe string to probe1.txt"
+LONG_DESC = "Create sub directory and write two lines to sub/long.txt"
+LONG_LAST = "oscar-papa-quebec-romeo-sierra-tango-uniform-victor-whiskey-xray-yankee-zulu >> sub/long.txt"
+
+
+def _bash(cmd, desc=None):
+    ti = {"command": cmd}
+    if desc is not None:
+        ti["description"] = desc
+    return ap.Request("s", "Bash", ti, CWD)
+
+
+def _drawn(cmd_lines, desc="", above=False, bar=False):
+    """The BASH dialog with its command and description lines replaced."""
+    pre = "   │ " if bar else "   "
+    body = [pre + l if l else pre.rstrip() for l in cmd_lines]
+    d = ["   " + desc] if desc else []
+    old = "   " + PROBE_CMD + "\n   " + PROBE_DESC + "\n"
+    assert old in BASH
+    return ap.read_screen(BASH.replace(old, "\n".join((d + body) if above else (body + d)) + "\n"))
+
+
+def test_match_a_long_command_drawn_whole_and_wrapped():                       # (b)
+    assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
+    assert ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, PROBE_DESC))
+    assert ap.matches(_drawn([PROBE_CMD], PROBE_DESC, above=True), _bash(PROBE_CMD, PROBE_DESC))
+    assert ap.matches(_drawn([PROBE_CMD]), _bash(PROBE_CMD))
+    assert ap.matches(ap.read_screen(BASH.replace("Bash command", "PowerShell command")),
+                      ap.Request("s", "PowerShell", {"command": PROBE_CMD, "description": PROBE_DESC}, CWD))
+
+
+def test_no_match_for_a_command_that_only_looks_cut():                          # fix A
+    """No capture shows Claude Code cutting a command with a mark, and a real command can end
+    in one: `go test ./...` is not `go test ./cmd/server`."""
+    assert not ap.matches(_drawn(["go test ./..."], "Run tests"), _bash("go test ./cmd/server", "Run tests"))
+    assert not ap.matches(_drawn(["rm -rf build…"]), _bash("rm -rf build/tmp"))
+    cut = BASH_LONG.replace("   │ " + LONG_LAST + "\n", "   │ oscar-papa-quebec…\n")
+    assert cut != BASH_LONG
+    assert not ap.matches(ap.read_screen(cut), _bash(LONG_CMD, LONG_DESC))
+    assert ap.matches(_drawn(["echo wait..."], PROBE_DESC), _bash("echo wait...", PROBE_DESC))
+
+
+HEREDOC = ["git commit -m \"$(cat <<'EOF'", "Fix the thing", "", "Body line here", "EOF", ")\""]
+
+
+def test_the_command_is_the_whole_drawn_region():                               # fix B
+    # More command after a blank line, a `Tip:` line or a question line is still command.
+    assert not ap.matches(_drawn([PROBE_CMD, "", "rm -rf ~"], PROBE_DESC), _bash(PROBE_CMD, PROBE_DESC))
+    assert not ap.matches(_drawn([PROBE_CMD, "", "rm -rf ~"]), _bash(PROBE_CMD))
+    assert not ap.matches(_drawn(["rm -rf ~", "", PROBE_CMD], PROBE_DESC), _bash(PROBE_CMD, PROBE_DESC))
+    assert not ap.matches(_drawn([PROBE_CMD, "Tip: x; rm -rf ~"]), _bash(PROBE_CMD))
+    assert not ap.matches(_drawn([PROBE_CMD, "Do you want to proceed?", "rm -rf ~"]), _bash(PROBE_CMD))
+    assert not ap.matches(_drawn([PROBE_CMD, "", "rm -rf ~"], PROBE_DESC, above=True),
+                          _bash(PROBE_CMD, PROBE_DESC))
+    # A command with a blank line in it (a heredoc commit message) matches when drawn whole.
+    whole = "\n".join(HEREDOC)
+    assert ap.matches(_drawn(HEREDOC, "Commit the fix", bar=True), _bash(whole, "Commit the fix"))
+    assert ap.matches(_drawn(HEREDOC, "Commit the fix", above=True, bar=True),
+                      _bash(whole, "Commit the fix"))
+    # Claude Code always draws a command with a line break with its bar; drawn without, no match.
+    assert not ap.matches(_drawn(HEREDOC, "Commit the fix"), _bash(whole, "Commit the fix"))
+
+
+def test_white_space_may_differ_only_where_a_line_wraps():                      # fix C
+    assert not ap.matches(_drawn(["rm -rf ~/ build"], "Clean"), _bash("rm -rf ~/build", "Clean"))
+    assert not ap.matches(_drawn(["rm -rf / tmp/x"]), _bash("rm -rf /tmp/x"))
+    assert not ap.matches(_drawn(["echo a", "b"]), _bash("echo ab"))       # no wrap inside a word
+    assert not ap.matches(_drawn(["echo a", "b"]), _bash("echo a b"))      # `b` would have fit
+    assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
+
+
+def test_the_description_must_be_drawn_whole():                                 # fix E
+    assert not ap.matches(_drawn([PROBE_CMD, "W..."]), _bash(PROBE_CMD, PROBE_DESC))
+    assert not ap.matches(_drawn([PROBE_CMD, "Write probe ..."]), _bash(PROBE_CMD, PROBE_DESC))
+    assert not ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, "Writing probe string to probe1.txt"))
+
+
+def test_nothing_may_follow_the_description_below_the_command():
+    """Every row between the title and the question is accounted for: after the description
+    drawn below the command, only blank rows."""
+    assert not ap.matches(_drawn(["echo hi", "pwd", "", "rm -rf build"]), _bash("echo hi", "pwd"))
+    assert ap.matches(_drawn(["echo hi", "pwd", ""]), _bash("echo hi", "pwd"))
+    # Claude Code's own reason, drawn with a bar at the dialog's left edge, is accounted for;
+    # the same row drawn where command text goes is not.
+    assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
+    moved = BASH_LONG.replace(" │ Compound command", "   │ Compound command")
+    assert moved != BASH_LONG
+    assert not ap.matches(ap.read_screen(moved), _bash(LONG_CMD, LONG_DESC))
+    # A description that is itself the next command line cannot pass for the description
+    # while the dialog draws its own description after it.
+    assert not ap.matches(_drawn(["echo hi", "rm -rf ~"], "Say hi"), _bash("echo hi", "rm -rf ~"))
+
+
+def test_command_text_cannot_fake_the_question_and_its_options():                # finding F2
+    """The real question sits at the dialog's own margin, where its title is (` Do you want`,
+    bash fixture line 19); a question or option row drawn where command text goes is command."""
+    fake = ["echo hi", "Do you want to proceed?", "1. Yes", "4. No", "rm -rf build"]
+    for bar in (False, True):
+        p = _drawn(fake, bar=bar)
+        assert p is not None and p.question == "Do you want to proceed?"
+        assert not ap.matches(p, _bash("echo hi")), bar
+        assert not ap.matches(_drawn(fake, PROBE_DESC, bar=bar), _bash("echo hi", PROBE_DESC)), bar
+    # The menu is the real one: the embedded `4. No` is never the key for No.
+    p = _drawn(["echo hi", "Do you want to proceed?", "1. Yes", "9. No", "rm -rf build"])
+    assert p.no_key == "4" and p.yes_key == "1"
+
+
+SHORT_CMD = "echo aaaaaaaaaaaaaaaaaaaaaaaaaa;"
+LONGER_CMD = SHORT_CMD + " rm -rf ~"
+# A dialog too narrow for LONGER_CMD (one line, under 80 columns, so drawn without a bar): it
+# soft-wraps onto a second plain row, the way a description row is drawn.
+NARROW = ("─" * 36 + "\n Bash command\n\n   " + SHORT_CMD + "\n   rm -rf ~\n\n"
+          " Do you want to proceed?\n > 1. Yes\n   2. No\n\n Esc to cancel\n")
+
+
+def test_a_soft_wrapped_row_never_passes_for_the_description():                # round 4, finding 1
+    p = ap.read_screen(NARROW)
+    assert p is not None and p.yes_key == "1" and p.no_key == "2"
+    assert ap.matches(p, _bash(LONGER_CMD))                   # it is that command, wrapped
+    assert not ap.matches(p, _bash(SHORT_CMD, "rm -rf ~"))    # so not this one, described
+    # Description above: a full first row then a short one may be one command, wrapped.
+    above = NARROW.replace("\n   rm -rf ~\n", "\n   ls\n")
+    assert ap.matches(ap.read_screen(above), _bash(SHORT_CMD + " ls"))
+    assert not ap.matches(ap.read_screen(above), _bash("ls", SHORT_CMD))
+    # ... while a short first row whose next word would have fitted is a separate row.
+    sep = NARROW.replace("   " + SHORT_CMD + "\n   rm -rf ~\n", "   Say hi\n   " + SHORT_CMD + "\n")
+    assert ap.matches(ap.read_screen(sep), _bash(SHORT_CMD, "Say hi"))
+    # In the real, wide dialog the description row could not be a wrap: it still matches.
+    assert ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, PROBE_DESC))
+
+
+def test_a_command_with_a_tab_or_control_character_never_matches():             # round 4, finding 2
+    """The dialog draws a tab as a space, so `printf 'a<TAB>b'` and `printf 'a b'` look alike."""
+    assert ap.matches(_drawn(["printf 'a b' > out.txt"]), _bash("printf 'a b' > out.txt"))
+    assert not ap.matches(_drawn(["printf 'a b' > out.txt"]), _bash("printf 'a\tb' > out.txt"))
+    assert not ap.matches(_drawn(["printf 'ab' > out.txt"]), _bash("printf 'a\x1bb' > out.txt"))
+    assert not ap.matches(_drawn(["printf 'ab' > out.txt"]), _bash("printf 'a\rb' > out.txt"))
+
+
+def test_a_command_lines_own_indent_must_agree():                               # round 5
+    """Leading white space can change what a line is: in a heredoc ` EOF` is text, `EOF` ends
+    it. Past the dialog's fixed gutter (`   │ `), a command line's indent must agree exactly."""
+    asked = ["cat <<'EOF' > notes.txt", " EOF", "rm -rf build", "EOF"]
+    shown = ["cat <<'EOF' > notes.txt", "EOF", "rm -rf build", "EOF"]
+    assert ap.matches(_drawn(asked, bar=True), _bash("\n".join(asked)))
+    assert not ap.matches(_drawn(shown, bar=True), _bash("\n".join(asked)))
+    assert not ap.matches(_drawn(asked, bar=True), _bash("\n".join(shown)))
+    # Trailing white space cannot be seen at all, so a line that has some never matches.
+    assert not ap.matches(_drawn(shown, bar=True), _bash("\n".join(shown[:3] + ["EOF "])))
+    # A one-line command is drawn without a bar, so its own indent cannot be told: no match.
+    assert not ap.matches(_drawn([PROBE_CMD], PROBE_DESC), _bash("  " + PROBE_CMD, PROBE_DESC))
+    # A barred row whose bar is not followed by the gutter's one space cannot be measured.
+    odd = _drawn(asked, bar=True)
+    raw = tuple(l.replace("│  EOF", "│EOF") for l in odd.raw)
+    assert raw != odd.raw
+    assert not ap.matches(dataclasses.replace(odd, raw=raw), _bash("\n".join(shown)))
+
+
+def test_the_bar_rule_counts_terminal_columns():                                # round 4, finding 3
+    wide = "echo " + "界" * 40                        # 45 characters, 85 columns
+    assert ap.matches(_drawn([wide], bar=True), _bash(wide))
+    assert not ap.matches(_drawn([wide]), _bash(wide))
+
+
+def test_a_command_row_never_passes_for_the_description():                       # finding F1
+    """Claude Code draws a command that has a line break or is wider than 80 columns with a bar
+    on every row, a shorter one-line command and the description without (bash fixture lines
+    16-17, bash_long lines 27-30). So barred rows are command rows."""
+    assert not ap.matches(_drawn(["echo hi", "rm -rf ~"], bar=True), _bash("echo hi", "rm -rf ~"))
+    assert not ap.matches(_drawn(["rm -rf ~", "echo hi"], bar=True), _bash("echo hi", "rm -rf ~"))
+    # A short one-line command drawn with a bar, or a long one drawn without, is not as drawn.
+    assert not ap.matches(_drawn([PROBE_CMD], PROBE_DESC, bar=True), _bash(PROBE_CMD, PROBE_DESC))
+    plain_long = BASH_LONG.replace("   │ ", "   ")
+    assert plain_long != BASH_LONG
+    assert not ap.matches(ap.read_screen(plain_long), _bash(LONG_CMD, LONG_DESC))
+    # The real fixtures still match their own requests.
+    assert ap.matches(ap.read_screen(BASH), _bash(PROBE_CMD, PROBE_DESC))
+    assert ap.matches(ap.read_screen(BASH_LONG), _bash(LONG_CMD, LONG_DESC))
+
+
+def test_no_match_when_only_the_first_120_characters_agree():                   # (a)
+    other = LONG_CMD.replace(">> sub/long.txt", ">> ~/.bashrc")
+    assert len(ap._squash(LONG_CMD)) > 120
+    assert ap._squash(LONG_CMD)[:120] == ap._squash(other)[:120]
+    screen = BASH_LONG.replace(LONG_LAST, LONG_LAST.replace(">> sub/long.txt", ">> ~/.bashrc"))
+    assert screen != BASH_LONG
+    assert not ap.matches(ap.read_screen(screen), _bash(LONG_CMD, LONG_DESC))
+
+
+def test_no_match_when_the_dialog_shows_more_command_than_was_asked():
+    more = BASH.replace("   " + PROBE_CMD + "\n", "   " + PROBE_CMD + "\n   rm -rf ~\n")
+    assert more != BASH
+    assert not ap.matches(ap.read_screen(more), _bash(PROBE_CMD, PROBE_DESC))
+    longer = BASH.replace("   " + PROBE_CMD + "\n", "   " + PROBE_CMD + "; rm -rf ~\n")
+    assert not ap.matches(ap.read_screen(longer), _bash(PROBE_CMD, PROBE_DESC))
+
+
+def test_no_match_when_the_dialog_shows_less_command_and_no_cut_mark():
+    """A shorter command with nothing to say it was cut is a different command (`rm -rf build`
+    is not `rm -rf build/tmp`)."""
+    screen = BASH.replace(PROBE_CMD, "rm -rf build")
+    assert not ap.matches(ap.read_screen(screen), _bash("rm -rf build/tmp", PROBE_DESC))
+    short = BASH_LONG.replace("   │ " + LONG_LAST + "\n", "")
+    assert not ap.matches(ap.read_screen(short), _bash(LONG_CMD, LONG_DESC))
+
+
+def test_no_match_when_only_the_case_differs():                                  # (d)
+    screen = BASH.replace(PROBE_CMD, "rm -R build")
+    assert not ap.matches(ap.read_screen(screen), _bash("rm -r build", PROBE_DESC))
+    assert ap.matches(ap.read_screen(screen), _bash("rm -R build", PROBE_DESC))
+
+
+def test_file_dialog_must_agree_with_the_folder_it_draws():                     # (e)
+    w = ap.read_screen(WRITE)                    # draws `notes\plan.md`, relative to the folder
+    assert ap.matches(w, ap.Request("s", "Write", {"file_path": CWD + "\\notes\\plan.md"}, CWD))
+    assert not ap.matches(w, ap.Request("s", "Write", {"file_path": CWD + "\\other\\plan.md"}, CWD))
+    assert not ap.matches(w, ap.Request("s", "Write", {"file_path": "C:\\elsewhere\\notes\\plan.md"}, CWD))
+    assert not ap.matches(w, ap.Request("s", "Write", {"file_path": CWD + "\\x\\notes\\plan.md"}, CWD))
+    # A full path drawn must be the request's own path.
+    full = ap.read_screen(WRITE.replace(" notes\\plan.md\n", " C:\\msys64\\tmp\\pw\\paprobe\\notes\\plan.md\n"))
+    assert ap.matches(full, ap.Request("s", "Write", {"file_path": CWD + "\\notes\\plan.md"}, CWD))
+    assert not ap.matches(full, ap.Request("s", "Write", {"file_path": "C:\\other\\notes\\plan.md"}, CWD))
+    # Only a base name drawn: the base name is all there is to compare.
+    bare = ap.read_screen(WRITE.replace(" notes\\plan.md\n", " plan.md\n"))
+    assert ap.matches(bare, ap.Request("s", "Write", {"file_path": CWD + "\\plan.md"}, CWD))
+    assert not ap.matches(bare, ap.Request("s", "Write", {"file_path": CWD + "\\plan2.md"}, CWD))
+
+
+def test_file_dialog_path_is_the_drawn_path_never_a_preview_line():             # fix D
+    def drawn(path, preview="1 hello from the probe"):
+        return ap.read_screen(WRITE.replace(" notes\\plan.md\n", " " + path + "\n")
+                              .replace("  1 hello from the probe", "  " + preview))
+    want = ap.Request("s", "Write", {"file_path": CWD + "\\notes\\plan.md"}, CWD)
+    assert not ap.matches(drawn("other.md", "plan.md"), want)
+    assert not ap.matches(drawn("other.md", "notes/plan.md"), want)
+    # A bare name drawn is relative to the session's folder like any other relative path.
+    assert not ap.matches(drawn("plan.md"), want)
+    # A path too wide for the dialog wraps; it is read whole up to the preview frame.
+    assert ap.matches(drawn("notes\\pl\n an.md"), want)
+
+
+def test_file_dialog_home_shortening(monkeypatch):
+    monkeypatch.setenv("USERPROFILE", "C:\\Users\\someone")
+    w = ap.read_screen(WRITE.replace(" notes\\plan.md\n", " ~\\notes\\plan.md\n"))
+    assert ap.matches(w, ap.Request("s", "Write", {"file_path": "C:\\Users\\someone\\notes\\plan.md"}, CWD))
+    assert not ap.matches(w, ap.Request("s", "Write", {"file_path": "C:\\Users\\other\\notes\\plan.md"}, CWD))
 
 
 # --------------------------------------------------------------------------- the deck
@@ -297,8 +598,10 @@ def test_3_d_types_the_no_option_and_nothing_runs(tmp_path, monkeypatch):
 
 
 def test_4_a_cut_line_opens_the_full_view_first_and_the_second_a_allows(tmp_path, monkeypatch):
+    # The request carries the description the dialog draws below the command.
     app, panes = _one_bash_app(tmp_path, monkeypatch, cmd=LONG_CMD, screen=BASH_LONG,
-                               after={("%0", "1"): RUNNING})
+                               after={("%0", "1"): RUNNING},
+                               ti={"command": LONG_CMD, "description": LONG_DESC})
     seen = {}
 
     async def drive():
@@ -420,9 +723,10 @@ def test_7_two_waiting_sessions_a_changes_only_the_selected_window(tmp_path, mon
     panes = Panes({"%0": BASH, "%5": BASH}, {("%0", "1"): RUNNING, ("%5", "1"): RUNNING})
     monkeypatch.setattr(tmuxctl, "run", panes.run)
     other = "C:\\msys64\\tmp\\pw\\other"
-    events = [start_event("a", "%0"), request_event("a", "%0", "Bash", {"command": PROBE_CMD}, ago=20),
+    ti = {"command": PROBE_CMD, "description": PROBE_DESC}   # what the BASH dialog draws
+    events = [start_event("a", "%0"), request_event("a", "%0", "Bash", ti, ago=20),
               start_event("b", "%5", cwd=other),
-              request_event("b", "%5", "Bash", {"command": PROBE_CMD}, cwd=other, ago=5)]
+              request_event("b", "%5", "Bash", ti, cwd=other, ago=5)]
     app = make_app(tmp_path, events, [window(3, "%0"), window(5, "%5", path=other)])
 
     async def drive():

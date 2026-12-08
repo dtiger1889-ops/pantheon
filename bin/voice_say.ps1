@@ -7,19 +7,24 @@
 # Home Assistant is reached at -HaBaseUrl with a long-lived access token saved by
 # `Read-Host -AsSecureString | Export-Clixml <-HaTokenStore>` (readable only by the same Windows user).
 # The words come in -TextFile, which this script deletes. It logs outcomes only, never the words, to
-# %TEMP%\pantheon_voice_say.log. A newer answer on the PC stops the one still playing; with
-# -NoPreempt (a status line) it is skipped instead while another answer plays. -StatusFile gets one
-# word per stage for the endpoint to wait on: "playing" (sound started), "done" (sound finished),
-# "skip" (left out under -NoPreempt) or "fail". Every step has a deadline, so the script always ends.
+# %TEMP%\pantheon_voice_say.log. A newer answer on the PC stops whatever still plays there (an older
+# answer or a status line); with -NoPreempt (a status line) it is skipped instead while anything
+# else plays. -StatusFile gets one word per stage for the endpoint to wait on: "playing" (sound
+# started), "done" (sound finished), "skip" (left out under -NoPreempt, or a status line stopped by
+# an answer) or "fail". Every step has a deadline, so the script always ends.
 # On the PC the speakers are unmuted and set to -SystemVolume percent (default 50) while an answer
 # plays, then put back the way they were; -SystemVolume 0 leaves them alone.
+# -Target pc -Sweep plays nothing: it removes the recordings of players that are gone and puts the
+# speakers back once every player that raised them is gone (the endpoint runs it when a player ends
+# abnormally, and when the endpoint starts).
 param(
   [Parameter(Mandatory)][ValidateSet('pc', 'ha')][string]$Target,
-  [Parameter(Mandatory)][string]$TextFile,
+  [string]$TextFile = '',
   [string]$Entity = '',
   [string]$Voice = '',
   [string]$StatusFile = '',
   [switch]$NoPreempt,
+  [switch]$Sweep,
   [string]$HaBaseUrl = 'http://homeassistant.local:8123',
   [string]$HaTokenStore = '',
   [ValidateRange(0, 100)][int]$SystemVolume = 50
@@ -35,15 +40,18 @@ function Stage([string]$word) {
   if ($StatusFile) { try { [IO.File]::AppendAllText($StatusFile, "$word`n") } catch { } }
 }
 
-try {
-  $text = Get-Content -LiteralPath $TextFile -Raw -Encoding UTF8
-} catch {
-  Note 'no text file'; Stage 'fail'; exit 1
-} finally {
-  Remove-Item -LiteralPath $TextFile -Force -ErrorAction SilentlyContinue
+if ($Sweep -and $Target -ne 'pc') { Note 'nothing to sweep for a Home Assistant speaker'; exit 0 }
+if (-not $Sweep) {
+  try {
+    $text = Get-Content -LiteralPath $TextFile -Raw -Encoding UTF8
+  } catch {
+    Note 'no text file'; Stage 'fail'; exit 1
+  } finally {
+    if ($TextFile) { Remove-Item -LiteralPath $TextFile -Force -ErrorAction SilentlyContinue }
+  }
+  $text = ($text -replace [char]0x2014, ', ' -replace [char]0x2013, ', ').Trim()
+  if (-not $text) { Note 'empty text'; Stage 'fail'; exit 0 }
 }
-$text = ($text -replace [char]0x2014, ', ' -replace [char]0x2013, ', ').Trim()
-if (-not $text) { Note 'empty text'; Stage 'fail'; exit 0 }
 
 if (-not $Voice) { $Voice = 'AvaNeural' }
 function Get-HaToken {
@@ -93,49 +101,62 @@ if ($Target -eq 'ha') {
   exit 0
 }
 
-# -Target pc. A newer answer stops the one still playing.
-# The pid file holds "<pid> <start time ticks>": a process is stopped only when both match and its
-# command line runs this script, so a reused process id never ends someone else's PowerShell.
+# -Target pc. A newer answer stops whatever still plays; a status line never stops anything.
+# The pid file holds "<pid> <start time ticks> <answer|status>", then that player's -StatusFile on a
+# second line: a process is stopped only when pid and start time match and its command line runs this
+# script, so a reused process id never ends someone else's PowerShell.
 $pidFile = Join-Path $env:TEMP 'pantheon_voice_say.pid'
+$myTicks = (Get-Process -Id $PID).StartTime.Ticks
 function Get-OwnPlayer {
-  $line = Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not ("$line" -match '^(\d+) (\d+)$')) { return $null }
+  $lines = @(Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)
+  if (-not ("$($lines | Select-Object -First 1)" -match '^(\d+) (\d+)(?: (answer|status))?$')) { return $null }
   $id, $ticks = [int]$Matches[1], [long]$Matches[2]
+  $role = if ($Matches[3]) { $Matches[3] } else { 'answer' }
   if ($id -eq $PID) { return $null }
   $p = Get-Process -Id $id -ErrorAction SilentlyContinue
   if (-not $p -or $p.StartTime.Ticks -ne $ticks) { return $null }
   $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue).CommandLine
   if ($cmd -notlike '*voice_say.ps1*') { return $null }
-  return $p
+  $status = if ($lines.Count -gt 1) { "$($lines[1])".Trim() } else { '' }
+  return [pscustomobject]@{ Process = $p; Role = $role; StatusFile = $status }
 }
-# One player at a time checks and registers (a named lock), and a status line (-NoPreempt) never
-# registers, so the pid file always names the answer a newer answer must stop.
-$lock = New-Object System.Threading.Mutex($false, 'Local\PantheonVoiceSay')
-try { [void]$lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { }
-try {
-$old = Get-OwnPlayer
-if ($old -and $NoPreempt) { Note 'skipped a status line, an answer is playing'; Stage 'skip'; exit 0 }
-$stopped = $false
-if ($old) {
-  Stop-Process -Id $old.Id -Force -ErrorAction SilentlyContinue
-  $stopped = $true
-  # A stopped player never reaches its own cleanup, so its recording goes here, once Windows has
-  # released the file (it can stay locked for a moment after the process ends).
-  [void]$old.WaitForExit(3000)
-  $rec = Join-Path $env:TEMP "pantheon_voice_$($old.Id).mp3"
+# Stops the player Get-OwnPlayer named (by its own process id) and removes its recording, which it
+# never gets to remove itself, once Windows has released the file (it can stay locked for a moment).
+function Stop-OwnPlayer($old) {
+  # A status line stopped before it said anything is told it was left out first, so the endpoint
+  # waiting on it does not have its puck say the status line over this answer.
+  if ($old.Role -eq 'status' -and $old.StatusFile -and (Test-Path -LiteralPath $old.StatusFile)) {
+    try { [IO.File]::AppendAllText($old.StatusFile, "skip`n") } catch { }
+  }
+  $proc = $old.Process
+  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+  [void]$proc.WaitForExit(3000)
+  $rec = Join-Path $env:TEMP "pantheon_voice_$($proc.Id).mp3"
   for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $rec); $i++) {
     Remove-Item -LiteralPath $rec -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $rec) { Start-Sleep -Milliseconds 100 }
   }
+  Note "stopped a $($old.Role) still playing"
 }
-# Recordings left by a player that died some other way are removed after ten minutes.
-Get-ChildItem -LiteralPath $env:TEMP -Filter 'pantheon_voice_*.mp3' -ErrorAction SilentlyContinue |
-  Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-10) } | Remove-Item -Force -ErrorAction SilentlyContinue
-if (-not $NoPreempt) {
-  "$PID $((Get-Process -Id $PID).StartTime.Ticks)" | Out-File -FilePath $pidFile -Encoding ascii -Force
-}
-} finally {
-  try { $lock.ReleaseMutex() } catch { }
+# One player at a time checks and registers (a named lock), and every player registers, status lines
+# too: whichever of a status line and an answer reaches the lock first, the other one never plays
+# over it (an answer stops a status line; a status line is skipped while anything plays).
+$stopped = $false
+if (-not $Sweep) {
+  $lock = New-Object System.Threading.Mutex($false, 'Local\PantheonVoiceSay')
+  try { [void]$lock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { }
+  try {
+    $old = Get-OwnPlayer
+    if ($old -and $NoPreempt) { Note "skipped a status line, a $($old.Role) is playing"; Stage 'skip'; exit 0 }
+    if ($old) { Stop-OwnPlayer $old; $stopped = $true }
+    # Recordings left by a player that died some other way are removed after ten minutes.
+    Get-ChildItem -LiteralPath $env:TEMP -Filter 'pantheon_voice_*.mp3' -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-10) } | Remove-Item -Force -ErrorAction SilentlyContinue
+    $role = if ($NoPreempt) { 'status' } else { 'answer' }
+    "$PID $myTicks $role`n$StatusFile" | Out-File -FilePath $pidFile -Encoding ascii -Force
+  } finally {
+    try { $lock.ReleaseMutex() } catch { }
+  }
 }
 
 # The speakers' volume and mute, through the Windows audio API (the default output device; it is
@@ -197,13 +218,24 @@ public static class PantheonSpeakers {
 # cleanup; its entry is dropped as soon as its process is gone.
 $speakerFile = Join-Path $env:TEMP 'pantheon_voice_speakers.json'
 $speakerLock = New-Object System.Threading.Mutex($false, 'Local\PantheonVoiceSpeakers')
-$me = "$PID $((Get-Process -Id $PID).StartTime.Ticks)"
+$me = "$PID $myTicks"
 function Get-LiveHolders($saved) {
   @($saved.holders | Where-Object {
     $id, $ticks = "$_" -split ' '
     $p = Get-Process -Id ([int]$id) -ErrorAction SilentlyContinue
     $p -and $p.StartTime.Ticks -eq [long]$ticks
   })
+}
+# A file nobody alive holds was left by a player that never put the speakers back. Its saved state is
+# still the one to return to only while its device shows what that player set (unmuted at the level
+# it applied); changed by hand since, the speakers are left as they are now.
+function Test-Untouched($saved) {
+  $dev = [string]$saved.device
+  $applied = if ($null -ne $saved.applied) { [double]$saved.applied } else { $SystemVolume / 100.0 }
+  try {
+    return [bool]($dev -and -not [PantheonSpeakers]::GetMuted($dev) -and
+      [math]::Abs([PantheonSpeakers]::GetLevel($dev) - $applied) -lt 0.01)
+  } catch { return $false }
 }
 function Use-Speakers([bool]$start) {
   $owned = $false
@@ -217,18 +249,11 @@ function Use-Speakers([bool]$start) {
     # `$others + $me` would glue two holders into one.
     $others = @(if ($saved) { Get-LiveHolders $saved | Where-Object { $_ -ne $me } })
     if ($start) {
-      # A file nobody alive holds is left by a player that never put the speakers back. Its saved state
-      # is still the one to return to only while its device shows what that player set (unmuted at
-      # the level it applied); changed by hand since, start again from what they are now. A device
-      # no longer the default is put back now, and this answer starts from the new default.
+      # A leftover nobody alive holds: a device no longer the default is put back now, and this
+      # answer starts from the new default.
       if ($saved -and -not $others) {
         $dev = [string]$saved.device
-        $applied = if ($null -ne $saved.applied) { [double]$saved.applied } else { $SystemVolume / 100.0 }
-        $untouched = $false
-        try {
-          $untouched = $dev -and -not [PantheonSpeakers]::GetMuted($dev) -and
-            [math]::Abs([PantheonSpeakers]::GetLevel($dev) - $applied) -lt 0.01
-        } catch { }
+        $untouched = Test-Untouched $saved
         if ($untouched -and $dev -ne [PantheonSpeakers]::DefaultId()) {
           [PantheonSpeakers]::Set($dev, [float]$saved.level, [bool]$saved.muted); $untouched = $false
         }
@@ -260,6 +285,42 @@ function Use-Speakers([bool]$start) {
     try { $speakerLock.ReleaseMutex() } catch { }
   }
 }
+# -Sweep: what players that are gone (crashed, or killed by something other than a newer answer)
+# left behind. A live player's recording and speakers are never touched.
+function Invoke-Sweep {
+  Get-ChildItem -LiteralPath $env:TEMP -Filter 'pantheon_voice_*.mp3' -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.Name -match '^pantheon_voice_(\d+)\.mp3$') {
+      $id = [int]$Matches[1]
+      $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue).CommandLine
+      if ($cmd -notlike '*voice_say.ps1*') {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        Note "swept the recording of player $id, which is gone"
+      }
+    }
+  }
+  $owned = $false
+  try { $owned = $speakerLock.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+  if (-not $owned) { Note 'sweep: speakers not checked, another player held the lock'; return }
+  try {
+    $saved = $null
+    try { $saved = Get-Content -LiteralPath $speakerFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+    if ($saved -and -not @(Get-LiveHolders $saved)) {
+      if (Test-Untouched $saved) {
+        [PantheonSpeakers]::Set([string]$saved.device, [float]$saved.level, [bool]$saved.muted)
+        Note 'sweep: speakers put back; the last player that raised them is gone'
+      } else {
+        Note 'sweep: the last player that raised the speakers is gone; they were changed since, left as they are'
+      }
+      Remove-Item -LiteralPath $speakerFile -Force -ErrorAction SilentlyContinue
+    }
+  } catch {
+    Note "sweep: speakers not changed: $($_.Exception.Message)"
+  } finally {
+    try { $speakerLock.ReleaseMutex() } catch { }
+  }
+}
+if ($Sweep) { Invoke-Sweep; exit 0 }
+
 # The answer this one stopped never puts the speakers back itself: do it now, before anything here can
 # fail, so a failed newer answer cannot leave them up. They go up again when this one plays.
 if ($stopped) { Use-Speakers $false }

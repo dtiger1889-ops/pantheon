@@ -45,6 +45,7 @@ WINDOWS = ("five_hour", "seven_day")
 # Basis words, printed on screen as they are.
 FITTED = "fitted"
 SEEDED = "seeded, not fitted"
+CALIBRATION = "calibration figure, not a live measure"
 FEW = "wide - few samples"
 NO_DATA = "not enough data"
 # Tokens for a size with no sized rows on file, while other finished workers exist: every size
@@ -175,6 +176,8 @@ def row_estimate(size: Optional[str], provider: str, window: str,
     low_r, high_r, basis = ratio_range(rate.samples)
     if rate.basis == SEEDED:
         labels.append(f"cost {SEEDED}")
+    elif rate.basis == CALIBRATION:
+        labels.append(f"cost: {CALIBRATION}")
     if basis != FITTED:
         labels.append(basis if basis != NO_DATA else "no range: " + NO_DATA)
     if low_r is None or high_r is None:

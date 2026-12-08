@@ -89,18 +89,30 @@ from HACS and give it the same address as its "Base Url" and the same token as i
 
 ## What you hear
 
-- Your words go in as `(said out loud to the <puck> puck in the <room>; answer in a few short spoken sentences) <what you said>`,
-  so the Assistant knows to keep it short and which puck heard you. You see it in the Claude app
-  like any other message.
+- Your words go in as `[voice · <room> (<puck>)] <what you said>` (`[voice]` when Home Assistant's
+  Instructions line below isn't set), and `· reply` is added when you answer the Assistant's own
+  question within a minute. The Assistant's system prompt teaches it what the tag means: speech-to-text
+  may have misheard you, only the first paragraph of its answer is spoken (the rest stays in the
+  Claude app), and anything that texts, emails, posts, pays, deletes or changes an account is refused
+  by voice until the "Hey Google, verify" unlock exists. You see the tagged message in the Claude app
+  like any other message. The prompt loads when the Assistant next starts.
+- Home Assistant's Instructions is no longer ignored: set the Pantheon agent's Instructions to
+  `pantheon-voice room={{ area_name(llm_context.device_id) }} puck={{ device_name(llm_context.device_id) }}`
+  so the endpoint can name the room and puck. The endpoint logs only the room and puck at debug level,
+  never your words.
 - A puck listed under `[voice.speak_on]` stays quiet and its answer plays elsewhere, in Home
   Assistant Cloud's voice (`pc_voice` / `ha_voice`): `"pc"` plays it on this PC's speakers, a
   `media_player.x` entity on that Home Assistant speaker. `bin/voice_say.ps1` does the
   playing and logs outcomes, never words, to `%TEMP%\pantheon_voice_say.log`. If it can't start,
   the puck says the answer itself. On this PC it unmutes the speakers and sets them to 50% while
   the answer plays, then puts mute and volume back the way they were
-  (`-SystemVolume` changes the 50, 0 leaves the speakers alone). If the player is killed before it
-  can put them back, they stay at 50% until the next answer ends, which restores them (unless they
-  were changed by hand in between, which it then keeps).
+  (`-SystemVolume` changes the 50, 0 leaves the speakers alone). If the player is killed or
+  crashes before it can put them back, the endpoint notices it ended and puts them back right
+  away, and removes the recording it left (unless the speakers were changed by hand in between,
+  which it then keeps). It does the same once when the VOICE window starts.
+- On this PC, a status line ("I'm still working on the last thing you asked", "Your Assistant is
+  in the middle of something") never plays over an answer: it is left out while an answer plays, and an answer that
+  starts while a status line plays stops the status line.
 - The answer is read out with formatting, code and web links taken out. A long answer is cut at a
   sentence, followed by "The rest is in the Claude app."
 - It types into the Assistant only when the Assistant is idle with nothing typed and no question

@@ -199,7 +199,9 @@ def test_a_server_that_answered_then_went_away_leaves_an_exit_capture_and_an_ale
     assert len(exits) == 1
     manifest = json.loads((exits[0] / "manifest.json").read_text())
     assert manifest["planned"] is False and manifest["server_log"] == str(log_file)
-    assert "srv line 2" in (exits[0] / "tmux-server-log-tail.txt").read_text()
+    tail_text = (exits[0] / "tmux-server-log-tail.txt").read_text()
+    assert "srv line 2" in tail_text
+    assert tail_text.startswith("# log last written ") and " s before this capture)" in tail_text
     assert any("windows events" == t["item"] for t in manifest["taken"])
     assert [t for t, _ in rig.toasts] == ["Pantheon's tmux server ended"]
     assert "/" not in rig.toasts[0][1] and "\\" not in rig.toasts[0][1]   # lock-screen text: no path
@@ -950,3 +952,145 @@ def test_the_empty_pane_check_runs_once_a_minute_while_healthy(tmp_path):
     rig.clock.t += watch.EMPTY_CHECK_SECONDS
     rig.w.cycle()
     assert sum(1 for c in rig.tmux.calls if c[0] == "list-panes") == 2
+
+
+class ViewTmux(FakeTmux):
+    """FakeTmux whose `list-clients` answers VIEW_FMT and records `detach-client`. `views` rows are
+    (tty, last input, attached at[, session[, group]]); `later` is what each re-read answers."""
+
+    def __init__(self, views, later=None):
+        super().__init__()
+        self.answers = [views] + list(later or [])
+        self.detached = []
+
+    @staticmethod
+    def _line(row):
+        tty, activity, created, session, group = (tuple(row) + ("pantheon", ""))[:5]
+        return f"{tty}|{activity}|{created}|{session}|{group}\n"
+
+    def __call__(self, *args, tmux=None, check=False):
+        if args[0] == "list-clients":
+            self.calls.append(args)
+            rows = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            return _cp(0, "".join(self._line(r) for r in rows))
+        if args[0] == "detach-client":
+            self.calls.append(args)
+            self.detached.append(args[2])
+            return _cp(0)
+        return super().__call__(*args, tmux=tmux, check=check)
+
+
+def test_an_idle_view_is_detached_only_beside_a_view_used_since(tmp_path):
+    rig = Rig(tmp_path)
+    now = int(rig.clock())
+    old = now - 3 * 3600
+    rig.w.run = rig.tmux = ViewTmux([("/dev/cons0", now - 20 * 60, old),   # idle 20 min: detached
+                                     ("/dev/pty3", now - 60, old),          # typed a minute ago
+                                     ("/dev/pty9", now - 16 * 60, old)])    # idle 16 min: detached
+    assert rig.w.detach_idle_views() == ["/dev/cons0", "/dev/pty9"]
+    for lone in ("/dev/pty17", "/dev/cons0"):                               # a lone view stays,
+        rig.w.run = rig.tmux = ViewTmux([(lone, old, old)])                 # console or not
+        assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+    rig.w.run = rig.tmux = ViewTmux([("/dev/pty17", now - 10 * 60, old), ("/dev/pty3", now, old)])
+    assert rig.w.detach_idle_views() == []                                  # not idle long enough
+
+
+def test_a_view_that_only_attached_does_not_push_out_the_one_being_watched(tmp_path):
+    # tmux stamps a new view's activity with its attach time, so attaching is not using it.
+    rig = Rig(tmp_path)
+    now = int(rig.clock())
+    rig.w.run = rig.tmux = ViewTmux([("/dev/pty17", now - 40 * 60, now - 3 * 3600),
+                                     ("/dev/pty3", now - 60, now - 60)])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+
+
+def test_views_of_other_sessions_neither_count_nor_get_detached(tmp_path):
+    rig = Rig(tmp_path)
+    now, old = int(rig.clock()), int(rig.clock()) - 3 * 3600
+    rig.w.run = rig.tmux = ViewTmux([
+        ("/dev/pty17", now - 40 * 60, old, "pantheon", ""),         # idle desk, alone in pantheon
+        ("/dev/pty3", now - 60, old, "main", ""),                    # busy view of another session
+        ("/dev/pty5", now - 50 * 60, old, "other", ""),              # idle view of another session
+    ])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+    rig.w.run = rig.tmux = ViewTmux([
+        ("/dev/pty17", now - 40 * 60, old, "pantheon", "pantheon"),
+        ("/dev/pty3", now - 60, old, "pantheon-751192", "pantheon"),  # grouped view of the deck
+    ])
+    assert rig.w.detach_idle_views() == ["/dev/pty17"]
+
+
+def _lists(fake):
+    return sum(1 for c in fake.calls if c[0] == "list-clients")
+
+
+def test_a_view_typed_into_after_the_list_is_kept(tmp_path):
+    rig = Rig(tmp_path)
+    now, old = int(rig.clock()), int(rig.clock()) - 3 * 3600
+    first = [("/dev/pty17", now - 40 * 60, old), ("/dev/pty3", now - 60, old)]
+    typed = [("/dev/pty17", now, old), ("/dev/pty3", now - 60, old)]
+    rig.w.run = rig.tmux = ViewTmux(first, later=[typed])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+    assert _lists(rig.tmux) == 2                       # the target reached its re-read
+
+
+def test_a_view_left_alone_by_the_re_read_is_kept(tmp_path):
+    # The used view disconnects between the list and the detach: the idle one is now alone.
+    rig = Rig(tmp_path)
+    now, old = int(rig.clock()), int(rig.clock()) - 3 * 3600
+    first = [("/dev/pty17", now - 40 * 60, old), ("/dev/pty3", now - 60, old)]
+    rig.w.run = rig.tmux = ViewTmux(first, later=[[("/dev/pty17", now - 40 * 60, old)]])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+    assert _lists(rig.tmux) == 2
+
+
+def test_input_in_the_second_a_view_attached_does_not_count_yet(tmp_path):
+    # Whole-second stamps: attaching and typing in one second look like attaching only.
+    rig = Rig(tmp_path)
+    now, old = int(rig.clock()), int(rig.clock()) - 3 * 3600
+    rig.w.run = rig.tmux = ViewTmux([("/dev/pty17", now - 40 * 60, old), ("/dev/pty3", now, now)])
+    assert rig.w.detach_idle_views() == []
+    rig.w.run = rig.tmux = ViewTmux([("/dev/pty17", now - 40 * 60, old), ("/dev/pty3", now, now - 1)])
+    assert rig.w.detach_idle_views() == ["/dev/pty17"]
+
+
+def test_idle_view_detach_off_or_unreadable_detaches_nothing(tmp_path):
+    rig = Rig(tmp_path, detach_idle_view_minutes=0)
+    rig.w.run = rig.tmux = ViewTmux([("/dev/cons0", 0, 0), ("/dev/pty3", int(rig.clock()), 0)])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.calls == []
+    rig = Rig(tmp_path)
+    rig.w.run = rig.tmux = ViewTmux([("/dev/cons0", "x", 0), ("/dev/pty3", int(rig.clock()), 0)])
+    assert rig.w.detach_idle_views() == [] and rig.tmux.detached == []
+
+
+def test_the_idle_view_check_rides_the_once_a_minute_pass(tmp_path):
+    rig = Rig(tmp_path, planned_restart=False)
+    rig.w.run = rig.tmux = ViewTmux([])
+    rig.w.cycle()
+    rig.w.cycle()
+    rig.clock.t += watch.EMPTY_CHECK_SECONDS
+    rig.w.cycle()
+    lists = [c for c in rig.tmux.calls if c[0] == "list-clients" and watch.VIEW_FMT in c]
+    assert len(lists) == 2
+
+
+@pytest.mark.parametrize("failure", [BlockingIOError(), OSError(5, "odd")], ids=["spawn-failed", "error"])
+def test_a_final_probe_that_could_not_run_ends_nothing(tmp_path, failure):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 3 + [failure])
+    rig.w.cycle()
+    _freeze(rig)
+    assert _kills(rig) == [] and rig.restarts == []
+    assert "last_freeze" not in rig.w.state and "last_auto_restart" not in rig.w.state
+    assert rig.toasts == [] and not rig.w.left_frozen
+    assert len(list(watch.health_dir(rig.cfg).glob("freeze-*"))) == 1   # the capture is kept
+    # the next failed-to-answer probe acts on the freeze at once
+    rig.tmux.outcomes[:] = ["timeout", "timeout"]
+    rig.w.cycle()
+    assert len(rig.restarts) == 1 and len(_kills(rig)) == 1
+
+
+def test_a_final_probe_that_times_out_still_ends_and_restarts(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    rig.w.cycle()
+    _freeze(rig)
+    assert len(_kills(rig)) == 1 and len(rig.restarts) == 1

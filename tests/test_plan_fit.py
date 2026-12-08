@@ -73,12 +73,13 @@ def test_empty_file_falls_back_to_seeds_and_readme_labelled_seeded():
     assert together[("claude", "five_hour")].basis == P.SEEDED
 
 
-def test_codex_is_not_enough_data():
+def test_codex_weekly_is_not_enough_data_and_five_hour_is_the_calibration_figure():
     rows = seed_rows() + sized_pairs()
     for lane in P.LANES:
         rates = fit.per_100k(rows, lane)
-        assert rates[("codex", "five_hour")].mid is None
-        est = P.row_estimate("medium", "codex", "five_hour", fit.token_table(rows), rates)
+        assert rates[("codex", "seven_day")].mid is None
+        assert rates[("codex", "five_hour")].basis == P.CALIBRATION
+        est = P.row_estimate("medium", "codex", "seven_day", fit.token_table(rows), rates)
         assert P.range_words(est) == "not enough data"
 
 
@@ -100,7 +101,8 @@ def test_believes_is_plain_json_with_row_counts():
     json.dumps(out)
     assert out["tokens"]["claude medium"]["rows"] == 6
     assert out["per_100k"]["claude one at a time five_hour"]["rows"] >= 11
-    assert out["per_100k"]["codex together five_hour"]["basis"] == "not enough data"
+    assert out["per_100k"]["codex together five_hour"]["basis"] == P.CALIBRATION
+    assert out["per_100k"]["codex together seven_day"]["basis"] == "not enough data"
 
 
 def test_refit_detail_keeps_the_pooled_numbers_and_adds_the_ratios():
@@ -173,3 +175,47 @@ def test_usage_mark_cli_after_size_writes_the_row(tmp_path, monkeypatch, capsys)
     assert limits.read_rows(cfg)[-1]["size"] == "large"
     with pytest.raises(SystemExit):
         limits.main(["after", "--size", "huge"])
+
+
+# --------------------------------------------------------------------------- Codex window lane
+
+CODEX_ROWS = Path(__file__).resolve().parent.parent / "calibration" / "codex-burn-2026-12-06.jsonl"
+
+
+def codex_rows() -> list[dict]:
+    # the measured rows are the owner's own usage timeline and stay out of the public copy
+    if not CODEX_ROWS.is_file():
+        pytest.skip("calibration/codex-burn-2026-12-06.jsonl is not in this copy")
+    return [json.loads(line) for line in CODEX_ROWS.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_codex_lane_over_the_calibration_rows_matches_derive_codex():
+    rate = fit.codex_rate(codex_rows())
+    assert rate.basis == P.FITTED and rate.count == 17
+    assert round(100_000.0 / rate.mid) == 20_070
+    per_point = sorted(100_000.0 / s for s in rate.samples)
+    assert round(per_point[0]) == 10_319 and round(per_point[-1]) == 25_068
+
+
+def test_codex_lane_falls_back_to_the_calibration_figure_and_says_so():
+    for rows in ([], seed_rows(), codex_rows()[:6]):
+        rate = fit.codex_rate(rows)
+        assert rate.basis == P.CALIBRATION and rate.samples == ()
+        assert round(100_000.0 / rate.mid) == fit.CODEX_CALIBRATION_TOKENS_PER_POINT
+
+
+def test_planner_text_for_codex_is_no_longer_not_enough_data():
+    from pantheon.planning import app
+
+    for rows, word in ((codex_rows(), "five-hour points per 100k"), ([], "calibration")):
+        rates = {lane: fit.per_100k(rows, lane) for lane in P.LANES}
+        assert rates[P.TOGETHER][("codex", "five_hour")].mid is not None
+        assert rates[P.SERIAL][("codex", "five_hour")].mid is not None
+        assert rates[P.TOGETHER][("codex", "seven_day")].mid is None      # weekly is not planned
+        beliefs = app.Beliefs(tokens=fit.token_table(rows), rates=rates, workers=0, current={})
+        for short in (False, True):
+            line = app._basis_line(beliefs, "codex", P.TOGETHER, short)
+            assert "not enough data" not in line.split(" · ")[0]
+            assert short or word in line
+        est = P.row_estimate("medium", "codex", "five_hour", beliefs.tokens, rates[P.TOGETHER])
+        assert est.known and P.range_words(est) != P.NO_DATA

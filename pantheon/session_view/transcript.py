@@ -9,9 +9,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
 from . import _common
+from . import plain_words
 from . import gitmarks as gitmarks_mod
 from . import titles as titles_mod
 from .models import (
@@ -38,46 +38,10 @@ _RANK_CUSTOM = 3
 # ---------------------------------------------------------------------------------- chip_summary
 
 def chip_summary(name: str, input_: Optional[dict]) -> str:
-    """The one-line chip for a tool call, capped to `CHIP_CHARS` (models.py)."""
-    input_ = input_ or {}
-    name = name or ""
-
-    if name in ("Read", "Edit", "Write"):
-        base = _common.tool_file(input_) or ""
-        return _common.cap_chip(f"{name} {base}".strip())
-
-    if name == "Bash":
-        command = input_.get("command") or ""
-        first_line = command.splitlines()[0] if command else ""
-        return _common.cap_chip(f"Bash {first_line[:60]}".rstrip())
-
-    if name == "Grep":
-        return _common.cap_chip(f"Grep {input_.get('pattern', '')}".rstrip())
-
-    if name == "Glob":
-        return _common.cap_chip(f"Glob {input_.get('pattern', '')}".rstrip())
-
-    if name == "Agent":
-        return _common.cap_chip(f"Agent {input_.get('description', '')}".rstrip())
-
-    if name == "Skill":
-        return _common.cap_chip(f"Skill {input_.get('skill', '')}".rstrip())
-
-    if name == "WebFetch":
-        url = input_.get("url") or ""
-        host = urlparse(url).netloc or url
-        return _common.cap_chip(f"WebFetch {host}".rstrip())
-
-    if name.startswith("mcp__"):
-        parts = name.split("__")
-        if len(parts) >= 3:
-            server = parts[1]
-            tool = "__".join(parts[2:])
-            first_val = _common.first_string_value(input_)
-            return _common.cap_chip(f"{server}: {tool} {first_val}".rstrip())
-
-    first_val = _common.first_string_value(input_)
-    return _common.cap_chip(f"{name} {first_val}".rstrip())
+    """The one-line chip for a tool call: one plain sentence (`plain_words.py`, codevibez's
+    wording rules), capped to `CHIP_CHARS` (models.py). A guaranteed loss leads with the
+    attention glyph: `▲ Deleting 'build' and everything inside it`."""
+    return _common.cap_chip(plain_words.tool_sentence(name or "", input_ or {}))
 
 
 # ---------------------------------------------------------------------------------- title helper

@@ -60,9 +60,12 @@ PROBE_TOOL = "test_function"  # the one tool Home Assistant's setup test sends
 MAX_HEARD_CHARS = 2000
 READ_TIMEOUT_SECONDS = 15     # a caller that stalls mid-request is dropped
 MAX_OPEN_CONNECTIONS = 8      # one voice turn at a time is served anyway; the rest is headroom
+LINGER_SECONDS = 2.0          # after an answer, unread request bytes are drained this long before closing
 # Home Assistant's agent Instructions carry one line saying which puck spoke (docs/voice-endpoint.md).
 ORIGIN_LINE = re.compile(r"pantheon-voice room=(?P<room>[^\n]*?) puck=(?P<puck>[^\n]*?)\s*$", re.M)
-ENTITY_ID = re.compile(r"media_player\.[a-z0-9_]+")
+ORIGIN_VALUE = re.compile(r"[\w][\w .'&/-]*")   # a room or puck name; an unfilled template or markup is not
+REPLY_WINDOW_SECONDS = 60     # a spoken follow-up this soon after a question is marked "reply"
+ENTITY_ID =re.compile(r"media_player\.[a-z0-9_]+")
 SAY_SCRIPT = PROJECT_ROOT / "bin" / "voice_say.ps1"
 POWERSHELL = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 SPOOL_MAX_AGE_SECONDS = 600   # a words file no player picked up in ten minutes is removed
@@ -70,6 +73,8 @@ SAY_START_WAIT_SECONDS = 25   # Home Assistant makes the audio, the PC fetches i
 SAY_DONE_WAIT_SECONDS = 150   # a spoken question of up to max_reply_chars, played to the end
 REQUEST_BUDGET_SECONDS = 540  # a whole request (Assistant wait + playing elsewhere) ends under the
                               # openai client's 600 s timeout, or Home Assistant resends it
+PLAYER_WATCH_SECONDS = 600    # past every deadline voice_say.ps1 sets itself (play capped at 180 s)
+SWEEP_WAIT_SECONDS = 60       # voice_say.ps1 -Sweep: two 5 s locks and a few file checks
 
 # Localhost, the private LAN ranges, and Tailscale (IPv4 100.64.0.0/10, IPv6 fd7a:115c:a1e0::/48).
 DEFAULT_ALLOW = ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -119,7 +124,7 @@ class Settings:
     reply_wait_seconds: int = 90
     max_reply_chars: int = 700
     repeat_window_seconds: int = 20
-    prefix: str = "(said out loud to {puck}; answer in a few short spoken sentences) "
+    prefix: str = "{tag} "           # {tag} = "[voice . Room (Puck)]"; {puck} still works in a custom prefix
     speak_on: tuple = ()              # (puck name lowercased, "pc" | "puck" | a media_player entity)
     pc_voice: str = "AvaNeural"       # Home Assistant Cloud voice played on this PC ("pc")
     ha_voice: str = "AvaNeural"       # the same, for a media_player target
@@ -216,7 +221,8 @@ def ip_allowed(address: str, networks) -> bool:
 def speakable(text: str, limit: int) -> str:
     """The Assistant's reply as something a speaker can say: no code blocks, no markdown marks, no
     raw links, and cut at a sentence end near `limit` with a pointer to the rest."""
-    s = re.sub(r"```.*?```", " ", text, flags=re.S)
+    s = re.sub(r"```.*?```", "\x00", text, flags=re.S)         # a code block is not a paragraph break
+    s = re.split(r"\n[ \t]*\n", s.strip(), maxsplit=1)[0].replace("\x00", " ")    # first paragraph only
     s = re.sub(r"`([^`]*)`", r"\1", s)
     s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)
     s = re.sub(r"https?://\S+", "a link", s)
@@ -228,10 +234,25 @@ def speakable(text: str, limit: int) -> str:
     s = " ".join(s.split())
     if len(s) <= limit:
         return s
-    cut = s[:limit]
+    question = ""
+    if asks_back(s):
+        head_end = max(s[:-1].rfind(". "), s[:-1].rfind("? "), s[:-1].rfind("! "))
+        question = s[head_end + 2:] if head_end >= 0 else s
+        if len(question) + len(SAY_REST) + 2 >= limit:
+            # Too long to keep beside the rest: speak the question alone, so the reply still
+            # ends in "?" and the puck listens again; a question longer than the limit is cut
+            # at a word and keeps its question mark.
+            if len(question) <= limit:
+                return question
+            return question[:limit - 1].rsplit(" ", 1)[0].rstrip(",;:") + "?"
+        s = s[:head_end + 1]
+    room = limit - len(question) - (1 if question else 0)
+    if len(s) <= room and question:
+        return f"{s} {question}"          # the head fits: nothing was cut
+    cut = s[:room]
     end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
-    cut = cut[:end + 1] if end > limit // 3 else cut[:cut.rfind(" ")].rstrip(",;:") + "..."
-    return f"{cut} {SAY_REST}"
+    cut = cut[:end + 1] if end > room // 3 else cut[:cut.rfind(" ")].rstrip(",;:") + "..."
+    return f"{cut} {SAY_REST}" + (f" {question}" if question else "")
 
 
 def voice_origin(messages) -> tuple[str, str]:
@@ -244,8 +265,17 @@ def voice_origin(messages) -> tuple[str, str]:
             m = ORIGIN_LINE.search(msg["content"])
             if m:
                 clean = [" ".join(v.split())[:40] for v in (m["room"], m["puck"])]
-                return tuple("" if v in ("None", "none", "unknown") else v for v in clean)
+                return tuple("" if v.lower() in ("none", "unknown", "unavailable") or not ORIGIN_VALUE.fullmatch(v)
+                             else v for v in clean)
     return "", ""
+
+
+def voice_tag(origin: tuple[str, str], reply: bool = False) -> str:
+    """The short tag in front of each spoken turn: `[voice · Kitchen (PuckA)]`, `[voice]` when the
+    line gave nothing usable, and `· reply` when the words answer the Assistant's own question."""
+    room, puck = origin
+    where = f"{room} ({puck})" if room and puck else room or puck
+    return "[" + " · ".join(p for p in ("voice", where, "reply" if reply else "") if p) + "]"
 
 
 def _clean(heard) -> str:
@@ -290,8 +320,9 @@ def clear_stale(spool: Path, older_than: float = SPOOL_MAX_AGE_SECONDS) -> None:
     """Remove spool files a player never picked up (it died before reading its words): the
     words must not stay on disk after the turn."""
     cutoff = time.time() - older_than
-    # Also the recordings a crashed PC player left in TEMP (voice_say.ps1 names them
-    # pantheon_voice_<pid>.mp3; a stopped one is removed by the player that stopped it).
+    # Also, as a backstop, old recordings a crashed PC player left in TEMP (voice_say.ps1 names them
+    # pantheon_voice_<pid>.mp3): a stopped one is removed by the player that stopped it, a crashed
+    # one by the sweep `watch_player` runs as soon as it ends.
     temp = Path(os.environ.get("TEMP") or tempfile.gettempdir())
     for f in [*spool.glob("*"), *temp.glob("pantheon_voice_*.mp3")]:
         try:
@@ -301,25 +332,82 @@ def clear_stale(spool: Path, older_than: float = SPOOL_MAX_AGE_SECONDS) -> None:
             pass
 
 
+def _player_env() -> dict:
+    """The environment for `bin/voice_say.ps1`. The script keeps its files under TEMP and finds the
+    Home Assistant token under LOCALAPPDATA; a shell started without them (seen from a nested MSYS2
+    bash) would end it at once."""
+    env = dict(os.environ)
+    # Only a Windows profile path (drive letter) is filled in; otherwise the script finds the
+    # folders itself, which beats pointing it at a POSIX home that has no AppData.
+    profile = env.get("USERPROFILE") or str(config_mod.HOME)
+    if re.match(r"^[A-Za-z]:[\\/]", profile):
+        env.setdefault("LOCALAPPDATA", f"{profile}/AppData/Local")
+        env.setdefault("TEMP", f"{env['LOCALAPPDATA']}/Temp")
+        env.setdefault("TMP", env["TEMP"])
+    return env
+
+
+def sweep_players(popen=subprocess.Popen) -> bool:
+    """Run `voice_say.ps1 -Target pc -Sweep`: remove the recordings of PC players that are gone and
+    put the speakers back once every player that raised them is gone (unless they were changed by
+    hand since). It plays nothing and calls nothing on Home Assistant. False when it could not run."""
+    args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", _windows_path(SAY_SCRIPT), "-Target", "pc", "-Sweep"]
+    try:
+        proc = popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, env=_player_env())
+        proc.wait(timeout=SWEEP_WAIT_SECONDS)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def watch_player(proc, sweep: Optional[Callable[[], object]] = None) -> None:
+    """Wait for a PC player to end. One that ended with any exit code but 0 may have been killed or
+    crashed before its own cleanup, which removes its recording and puts the speakers back: run the
+    sweep now, not at the next request. (Its own failure path exits 1 too, and so does a kill from
+    Task Manager or taskkill /F; the sweep touches only what players that are gone left, so a sweep
+    after an ordinary failure changes nothing.)"""
+    try:
+        code = proc.wait(timeout=PLAYER_WATCH_SECONDS)
+    except (OSError, subprocess.SubprocessError, AttributeError):
+        return          # still running past every deadline of its own, or not waitable: leave it
+    if code != 0:
+        log.info("voice: a PC player ended abnormally (exit %s); sweeping what it left", code)
+        (sweep or sweep_players)()
+
+
+def _watch_in_background(proc) -> None:
+    threading.Thread(target=watch_player, args=(proc,), name="voice-player-watch", daemon=True).start()
+
+
 def say_elsewhere(target: str, words: str, settings: Settings, spool: Path, until: str = "playing",
                   preempt: bool = True, budget: float = REQUEST_BUDGET_SECONDS,
                   popen=subprocess.Popen, clock: Callable[[], float] = time.monotonic,
-                  sleep: Callable[[float], None] = time.sleep) -> str:
+                  sleep: Callable[[float], None] = time.sleep,
+                  watch: Callable[[object], None] = _watch_in_background) -> str:
     """Run `bin/voice_say.ps1` to speak `words` on this PC ("pc") or on a Home Assistant media
     player, and wait for its word that the sound started (`until="playing"`) or finished
     (`until="done"`, for a question: the puck must not listen while the question still plays).
     The words travel in a file the script deletes, never on a command line. `preempt=False` (a
-    status line) skips it while another answer plays. Returns "done" (finished), "playing"
+    status line) skips it while anything else plays there, and an answer stops a status line still
+    playing. Returns "done" (finished), "playing"
     (started; for a question, still sounding when the wait ran out), "skip", or "" when the script
     could not start, said "fail", ended without a word, or never started in time (then it is
-    stopped): on "" the puck says the words itself."""
+    stopped): on "" the puck says the words itself. A PC player is handed to `watch`, which sweeps
+    up after it if it dies before its own cleanup."""
+    stem = uuid.uuid4().hex
+    text_file, status = spool / f"{stem}.txt", spool / f"{stem}.status"
     try:
         spool.mkdir(parents=True, exist_ok=True)
         clear_stale(spool)
-        stem = uuid.uuid4().hex
-        text_file, status = spool / f"{stem}.txt", spool / f"{stem}.status"
         text_file.write_text(words, encoding="utf-8")
+        # There before the player starts, so an answer that stops this player (a status line)
+        # before its first word can write "skip" into it, and never into one already cleaned up.
+        status.write_text("", encoding="utf-8")
     except OSError:
+        text_file.unlink(missing_ok=True)
+        status.unlink(missing_ok=True)
         return ""
     args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", _windows_path(SAY_SCRIPT), "-TextFile", _windows_path(text_file),
@@ -330,22 +418,15 @@ def say_elsewhere(target: str, words: str, settings: Settings, spool: Path, unti
         args += ["-Target", "ha", "-Entity", target, "-Voice", settings.ha_voice]
     if not preempt:
         args.append("-NoPreempt")
-    # The script keeps its files under TEMP and finds the Home Assistant token under LOCALAPPDATA;
-    # a shell started without them (seen from a nested MSYS2 bash) would end it at once.
-    env = dict(os.environ)
-    # Only a Windows profile path (drive letter) is filled in; otherwise the script finds the
-    # folders itself, which beats pointing it at a POSIX home that has no AppData.
-    profile = env.get("USERPROFILE") or str(config_mod.HOME)
-    if re.match(r"^[A-Za-z]:[\\/]", profile):
-        env.setdefault("LOCALAPPDATA", f"{profile}/AppData/Local")
-        env.setdefault("TEMP", f"{env['LOCALAPPDATA']}/Temp")
-        env.setdefault("TMP", env["TEMP"])
     try:
         proc = popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+                     stderr=subprocess.DEVNULL, start_new_session=True, env=_player_env())
     except OSError:
         text_file.unlink(missing_ok=True)
+        status.unlink(missing_ok=True)
         return ""
+    if target == "pc":
+        watch(proc)       # a PC player that dies before its own cleanup is swept up after at once
 
     def stages() -> set:
         try:
@@ -413,6 +494,7 @@ class Voice:
         # Kept per turn, so another puck's request or a status line never changes this one's.
         self._recent: dict[tuple[str, str], list] = {}
         self._recent_lock = threading.Lock()
+        self._last_turn: Optional[tuple] = None     # (HA conversation id, when, reply ended with "?")
 
     def target(self, origin: tuple[str, str]) -> str:
         """Where this puck's answer plays: "puck" unless `[voice.speak_on]` names it."""
@@ -448,7 +530,15 @@ class Voice:
         log.info("voice: could not start the speaker for %s; the puck speaks instead", target)
         return words
 
-    def answer(self, heard: str, origin: tuple[str, str] = ("", "")) -> tuple[str, str]:
+    def is_reply(self, conv_id: str) -> bool:
+        """True when `conv_id` is the last turn's Home Assistant conversation id, that turn's answer
+        ended with "?", and it was under REPLY_WINDOW_SECONDS ago."""
+        with self._recent_lock:
+            last = self._last_turn
+        return bool(conv_id and last and last[0] == conv_id and last[2]
+                    and self.clock() - last[1] <= REPLY_WINDOW_SECONDS)
+
+    def answer(self, heard: str, origin: tuple[str, str] = ("", ""), conv_id: str = "") -> tuple[str, str]:
         key = self._turn(heard, origin)
         text = key[0]
         if not text:
@@ -467,13 +557,15 @@ class Voice:
             if not self.cfg.assistant_settings().enabled:
                 return "off", SAY_OFF
             since = self.now()
-            prefix = self.settings.prefix.replace("{puck}", where_words(origin))
+            tag = voice_tag(origin, self.is_reply(conv_id))
+            prefix = self.settings.prefix.replace("{tag}", tag).replace("{puck}", where_words(origin))
             outcome, _words = self.port.deliver(prefix + text)
             if outcome != "sent":
                 return outcome, {"not_running": SAY_NOT_RUNNING, "busy": SAY_BUSY}.get(outcome, SAY_SEND_FAILED)
             code, words = self._wait_for_reply(since)
             with self._recent_lock:
                 self._recent[key] = [self.clock(), code, words, ""]
+                self._last_turn = (conv_id, self.clock(), code == "replied" and asks_back(words))
             return code, words
         finally:
             self._lock.release()
@@ -637,7 +729,9 @@ class _Handler(BaseHTTPRequestHandler):
         voice = self.server.voice
         heard = last_user_text(body["messages"])
         started = voice.clock()
-        code, words = voice.answer(heard, origin)
+        conv = body.get("user") if isinstance(body.get("user"), str) else ""
+        log.debug("voice: origin room=%s puck=%s", origin[0] or "-", origin[1] or "-")
+        code, words = voice.answer(heard, origin, conv_id=conv[:100])
         target = voice.target(origin)
         log.info("voice: %s from %s, answer on %s", code, origin[1] or "an unnamed puck", target)
         self._send_completion(voice.route(code, words, origin, heard=heard, started=started), model, stream)
@@ -670,8 +764,33 @@ class VoiceServer(ThreadingHTTPServer):
 
     def shutdown_request(self, request) -> None:
         with self._open_lock:
+            accepted = request in self._open
+        if accepted:          # never on the accept loop: a refused caller is just closed
+            self._linger(request)
+        with self._open_lock:
             self._open.discard(request)
         super().shutdown_request(request)
+
+    def _linger(self, request) -> None:
+        """Half-close, then read and drop what the caller still sends until it closes, for at most
+        LINGER_SECONDS. A refusal (wrong token, too large, unknown path) is sent before the request
+        body is read; closing a socket with unread bytes resets the connection, and the caller then
+        loses the answer already sent (a 401 shows up as a dropped connection)."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + LINGER_SECONDS
+            left = self.settings.max_body_bytes + 65536
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                request.settimeout(remaining)
+                chunk = request.recv(min(65536, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            pass
 
 
 class VoiceServer6(VoiceServer):
@@ -730,6 +849,10 @@ def main(argv: Optional[list] = None) -> int:
         log.warning("listening on every network interface; the allowlist is the only address guard")
     voice = Voice(cfg, settings, VoicePort(cfg))
     server = make_server(voice, settings, token)
+    if any(where == "pc" for _puck, where in settings.speak_on):
+        # A player that died while no endpoint was watching (this window was closed) left its
+        # recording and maybe the speakers up: sweep once now, beside the listening.
+        threading.Thread(target=sweep_players, name="voice-start-sweep", daemon=True).start()
     print(f"Voice endpoint listening on {settings.bind}:{server.server_address[1]} (Ctrl-C stops it).")
     try:
         server.serve_forever()

@@ -74,12 +74,13 @@ def test_totals_line_shows_range_and_counts():
     assert "past one-at-a-time" not in view["basis"]           # together lane names batches
 
 
-def test_codex_says_not_enough_data():
+def test_codex_five_hour_uses_the_calibration_figure_and_weekly_says_not_enough_data():
     view = plan_app.render_plan(plan_app.open_rows(ROWS), ["a"], 0, _beliefs(10.0), "codex",
                                 P.TOGETHER, 160)
-    assert "5h: not enough data" in view["totals"][0]
-    assert "Codex: not enough data to cost this plan" in view["totals"]
-    assert "not enough data" in view["basis"]
+    assert "5h: not enough data" not in view["totals"][0]
+    assert "wk: not enough data" in view["totals"][0]
+    assert "Codex: not enough data to cost this plan" not in view["totals"]
+    assert "calibration figure" in view["basis"] and "not enough data" not in view["basis"].split(" · ")[0]
 
 
 def test_phone_width_is_one_line_per_row_without_the_weekly_column():

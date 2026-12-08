@@ -1,0 +1,305 @@
+"""bin/claude-relay drops plain mouse motion from Claude Code's input and passes everything else."""
+import importlib.machinery
+import importlib.util
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+_PATH = Path(__file__).resolve().parent.parent / "bin" / "claude-relay"
+_loader = importlib.machinery.SourceFileLoader("claude_relay", str(_PATH))
+_spec = importlib.util.spec_from_loader("claude_relay", _loader)
+relay = importlib.util.module_from_spec(_spec)
+_loader.exec_module(relay)
+
+MOTION = b"\x1b[<35;10;5M"
+
+
+def feed_all(*chunks, gap=0.0):
+    """Feed chunks `gap` seconds apart, flushing any hold that ran out in between, the way the
+    relay's loop does. Returns everything sent to Claude."""
+    f, now, out = relay.InputFilter(), 100.0, b""
+    for chunk in chunks:
+        d = f.deadline()
+        if d is not None and now >= d:
+            out += f.flush(d)  # the relay's loop wakes at the deadline itself
+        out += f.feed(chunk, now)
+        now += gap
+    return out, f
+
+
+def test_plain_motion_is_dropped():
+    out, f = feed_all(MOTION * 3)
+    assert out == b"" and f.held == b""
+
+
+@pytest.mark.parametrize("code", [39, 43, 51, 59])  # motion with shift / meta / ctrl held
+def test_motion_with_modifiers_is_dropped(code):
+    assert feed_all(b"\x1b[<%d;4;4M" % code)[0] == b""
+
+
+@pytest.mark.parametrize("report", [
+    b"\x1b[<0;12;5M", b"\x1b[<0;12;5m",   # left press, release
+    b"\x1b[<2;12;5M",                      # right press
+    b"\x1b[<32;14;5M", b"\x1b[<34;14;5M",  # drag with left / right held
+    b"\x1b[<64;13;5M", b"\x1b[<65;13;5M",  # wheel up / down
+    b"\x1b[<67;13;5M",                     # wheel event whose low bits read 3: still a wheel
+])
+def test_clicks_drags_and_wheel_pass(report):
+    assert feed_all(report)[0] == report
+
+
+def test_keys_and_text_pass_around_dropped_motion():
+    data = b"hi" + MOTION + b"\x1b[A" + MOTION + b"there\r"
+    assert feed_all(data)[0] == b"hi\x1b[Athere\r"
+
+
+@pytest.mark.parametrize("cut", range(1, len(MOTION)))
+def test_motion_split_anywhere_close_together_is_dropped(cut):
+    out, f = feed_all(MOTION[:cut], MOTION[cut:], gap=0.001)
+    assert out == b"" and f.held == b""
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_motion_split_after_escape_with_a_long_gap_still_types_nothing(cut):
+    # Audit 2026-11-18 finding 1: the Escape goes through alone, its report tail must not.
+    out, _ = feed_all(MOTION[:cut], MOTION[cut:], gap=0.1)
+    assert out == MOTION[:cut]
+
+
+@pytest.mark.parametrize("cut", range(3, len(MOTION)))
+def test_motion_split_after_the_mouse_prefix_waits_out_a_long_gap(cut):
+    out, _ = feed_all(MOTION[:cut], MOTION[cut:], gap=0.5)
+    assert out == b""
+
+
+def test_a_held_mouse_prefix_is_released_when_nothing_follows():
+    # Audit finding 2: never held forever.
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b[<35;10;5", 100.0) == b""
+    assert f.deadline() == 100.0 + relay.HOLD_MOUSE_SECONDS
+    assert f.flush(101.5) == b"\x1b[<35;10;5"
+
+
+def test_text_after_an_orphan_window_is_not_dropped():
+    out, _ = feed_all(b"\x1b", b"[<35;10;5M", gap=1.0)  # tail arrives long after: just text
+    assert out == b"\x1b[<35;10;5M"
+
+
+def test_split_click_is_rejoined_whole():
+    click = b"\x1b[<0;12;5M"
+    assert feed_all(b"x" + click[:5], click[5:], gap=0.001)[0] == b"x" + click
+
+
+def test_bare_escape_deadline_is_fixed_from_when_it_arrived():
+    # Audit finding 3: the deadline does not move while other input or output arrives.
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b", 100.0) == b""
+    assert f.deadline() == 100.0 + relay.HOLD_KEY_SECONDS
+    assert f.feed(b"", 100.02) == b""
+    assert f.deadline() == 100.0 + relay.HOLD_KEY_SECONDS
+
+
+def test_other_escape_sequences_are_not_held():
+    for seq in (b"\x1b[A", b"\x1b[1;5C", b"\x1bOP", b"\x1b[I", b"\x1b<"):
+        assert feed_all(seq)[0] == seq
+
+
+def test_pasted_text_is_left_alone_even_if_it_looks_like_motion():
+    # Audit finding 8.
+    paste = b"\x1b[200~log: " + MOTION + b" end\x1b[201~"
+    assert feed_all(paste)[0] == paste
+    out, f = feed_all(b"\x1b[200~a" + MOTION[:4], MOTION[4:] + b"\x1b[201~" + MOTION, gap=0.001)
+    assert out == b"\x1b[200~a" + MOTION + b"\x1b[201~" and not f.in_paste
+
+
+@pytest.mark.parametrize("cut", range(1, len(b"\x1b[200~")))
+def test_paste_start_split_across_reads_still_protects_the_paste(cut):
+    # Re-audit finding 1.
+    start = b"\x1b[200~"
+    out, f = feed_all(start[:cut], start[cut:] + MOTION + b"\x1b[201~", gap=0.001)
+    assert out == start + MOTION + b"\x1b[201~" and not f.in_paste
+
+
+@pytest.mark.parametrize("cut", range(1, len(b"\x1b[201~")))
+def test_paste_end_split_across_reads_ends_the_paste(cut):
+    # Re-audit finding 2: motion after the paste is dropped again.
+    end = b"\x1b[201~"
+    out, f = feed_all(b"\x1b[200~x" + end[:cut], end[cut:] + MOTION, gap=0.001)
+    assert out == b"\x1b[200~x" + end and not f.in_paste
+
+
+def test_orphan_tail_split_over_two_more_reads_is_dropped():
+    # Re-audit finding 3.
+    out, f = feed_all(b"\x1b", b"[<35;", b"10;5M", gap=0.1)
+    assert out == b"\x1b" and f.held == b""
+
+
+def test_a_new_mouse_prefix_gets_its_own_hold_clock():
+    # Re-audit finding 5.
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b[<35;", 100.0) == b""
+    assert f.feed(b"10;5M\x1b[<", 100.9) == b""
+    assert f.deadline() == 100.9 + relay.HOLD_MOUSE_SECONDS
+
+
+def test_exit_code_follows_the_shell_convention():
+    assert relay.exit_code(0) == 0
+    assert relay.exit_code(3 << 8) == 3
+    assert relay.exit_code(signal.SIGTERM) == 128 + signal.SIGTERM
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_relay_ends_its_child_and_restores_the_tty_on_sigterm(tmp_path):
+    # Audit findings 4 and 5: no child left running, terminal back to cooked mode.
+    import pty as _pty
+    import termios
+    pid_file = tmp_path / "child.pid"
+    script = f"echo $$ > {pid_file}; exec sleep 30"
+    pid, fd = _pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
+    for _ in range(100):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        time.sleep(0.05)
+    child = int(pid_file.read_text())
+    os.kill(pid, signal.SIGTERM)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
+    assert termios.tcgetattr(fd)[3] & termios.ICANON
+    for _ in range(60):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(child, signal.SIGKILL)
+        pytest.fail("relay left its child running")
+    os.close(fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(tmp_path):
+    # Re-audit findings 6 and 7: the child ignores SIGHUP, so cleanup must reach SIGKILL even
+    # with a second TERM arriving while it waits.
+    import pty as _pty
+    pid_file = tmp_path / "child.pid"
+    script = f"trap '' HUP; echo $$ > {pid_file}; while :; do sleep 1; done"
+    pid, fd = _pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
+    for _ in range(100):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        time.sleep(0.05)
+    child = int(pid_file.read_text())
+    os.kill(pid, signal.SIGTERM)
+    time.sleep(0.5)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
+    for _ in range(60):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(child, signal.SIGKILL)
+        pytest.fail("relay left its child running")
+    os.close(fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_bad_log_path_does_not_break_the_relay(tmp_path):
+    # Audit finding 6.
+    import pty as _pty
+    env = dict(os.environ, CLAUDE_RELAY_LOG=str(tmp_path / "missing" / "log.txt"))
+    pid, fd = _pty.fork()
+    if pid == 0:
+        os.execve(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", "exit 7"], env)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 7
+    os.close(fd)
+
+
+def test_without_a_tty_the_relay_just_runs_the_command():
+    cp = subprocess.run([sys.executable, str(_PATH), "/usr/bin/bash", "-c", "echo ok; exit 4"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert (cp.stdout.strip(), cp.returncode) == ("ok", 4)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_relay_exits_when_child_leaves_a_grandchild_holding_the_pty(tmp_path):
+    import pty as _pty
+    import shlex
+
+    pid_file = tmp_path / "grandchild.pid"
+    # An ignored HUP survives exec, so closing the child's terminal will not end sleep.
+    script = f"trap '' HUP; sleep 30 & echo $! > {shlex.quote(str(pid_file))}; exit 3"
+    pid, fd = _pty.fork()
+    if pid == 0:
+        os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
+    reaped = False
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                reaped = True
+                break
+            time.sleep(0.02)
+        assert reaped, "relay stayed alive after its child exited with code 3"
+        assert os.waitstatus_to_exitcode(status) == 3
+        # The relay must leave the grandchild alone.
+        os.kill(int(pid_file.read_text()), 0)
+    finally:
+        if pid_file.exists() and pid_file.read_text().strip():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if not reaped:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_relay_writes_the_childs_last_output_before_exiting(tmp_path):
+    import pty as _pty
+
+    output_file = tmp_path / "output.txt"
+    expected = b"x" * 200000 + b"last line\n"
+    script = "import sys; sys.stdout.buffer.write(b'x' * 200000 + b'last line\\n'); sys.exit(7)"
+    pid, fd = _pty.fork()
+    if pid == 0:
+        with output_file.open("wb") as output:
+            os.dup2(output.fileno(), 1)
+        os.execv(sys.executable, [sys.executable, str(_PATH), sys.executable, "-c", script])
+    reaped = False
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                reaped = True
+                break
+            time.sleep(0.02)
+        assert reaped, "relay did not exit after its final output"
+        assert os.waitstatus_to_exitcode(status) == 7
+        assert output_file.read_bytes().replace(b"\r\n", b"\n") == expected
+    finally:
+        if not reaped:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)

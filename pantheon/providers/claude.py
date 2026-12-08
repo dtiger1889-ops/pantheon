@@ -182,7 +182,9 @@ def claude_command(base: str, options: Optional[dict] = None) -> str:
         # transcript as a `custom-title` record.
         cmd += f' --name "{name}"'
     for folder in options.get("add_dirs") or []:
-        folder = str(folder).replace('"', "").strip()
+        # One spelling, forward slashes: a Windows root glued to a posix join gave the Assistant
+        # `C:\Users\...\Local/Claude-Data/...` (2026-11-18).
+        folder = str(folder).replace('"', "").strip().replace("\\", "/")
         if folder:
             cmd += f' --add-dir "{folder}"'      # e.g. the Assistant's shared memory folder
     memory_dir = str(options.get("auto_memory_dir") or "").replace("'", "").replace('"', "").strip()
@@ -386,11 +388,15 @@ class ClaudeProvider:
         # "Yes, I trust this folder" and pressing Enter (`dialogs.answer`). Claude Code has no flag
         # that pre-trusts a folder for an interactive session (2.1.283 `--help`: only `-p` skips
         # it), and editing ~/.claude.json races the running Claude processes that rewrite it.
+        # The add-dir question (2.1.326+, "Adding a new directory:") is answered the same way, but
+        # only for a folder the caller listed in `own_add_dirs` (the Assistant's memory folder,
+        # which Pantheon itself put on the command line): `dialogs.may_auto_answer`.
         # Every other question (a new MCP server, bypass-permissions, settings) is left for the user;
         # the supervisor surfaces it on the row and toasts.
         waited = 0.0
         screen = ""
-        answered = False
+        answered: set[str] = set()      # kinds answered yes; trust can come first, then add-dir
+        own_add_dirs = options.get("own_add_dirs") or ()
         limit = PROMPT_TIMEOUT_SECONDS
         settled_view, settled_at = None, 0.0
         while waited < limit:
@@ -400,11 +406,12 @@ class ClaudeProvider:
             found = dialogs_mod.detect(screen, project=name)
             if found is not None:
                 limit = max(limit, DIALOG_WATCH_SECONDS)
-                if found.auto_answer and not answered:
+                if (found.kind not in answered
+                        and dialogs_mod.may_auto_answer(found, own_add_dirs)):
                     ok, why = dialogs_mod.answer(target, found, True, tmux=tmux, sleep=self._sleep)
                     log.info("window %s: %s -- %s", index, found.reason, why)
                     if ok:
-                        answered = True
+                        answered.add(found.kind)
                         continue
                 return LaunchResult(False, "tmux", index, name, tmux_pane=tmuxctl.pane_id(target, tmux),
                                     message=f"window {index} is {found.reason}; "

@@ -41,6 +41,7 @@ from .. import glyphs as glyphs_mod
 from .. import keys as keys_mod
 from .. import model_picker
 from .. import session_ctl
+from .. import stage as stage_mod
 from .. import theme as theme_mod
 from .. import tmuxctl
 from .. import tmuxfeed
@@ -2136,24 +2137,34 @@ class SupervisorPane(KeepAlive, Widget):
             return self.say(NOT_IN_TMUX_KILL, role="warning")
         if not row.in_pantheon:
             return self.say(OTHER_TMUX_KILL, role="warning")
-        question = f"close window {row.window_index} ({row.project or 'this agent'})?"
+        if row.window_index == stage_mod.DECK_WINDOW:
+            question = f"close {row.project or 'this agent'} (shown beside the deck)?"
+        else:
+            question = f"close window {row.window_index} ({row.project or 'this agent'})?"
         self.app.push_screen(
             Confirm(question, yes_label="Yes, close it (y)", no_label="No (n)", danger=True),
-            functools.partial(self._kill_confirmed, row.session_id),
+            functools.partial(self._kill_confirmed, row.session_id, row.tmux_pane),
         )
 
-    def _kill_confirmed(self, session_id: str, confirmed: Optional[bool]) -> None:
+    def _kill_confirmed(self, session_id: str, pane_id: Optional[str], confirmed: Optional[bool]) -> None:
         if not confirmed:
             return self.say("left it running")
-        self._do_kill(session_id)
+        self._do_kill(session_id, expected_pane_id=pane_id)
 
-    def _do_kill(self, session_id: str) -> None:
+    def _do_kill(self, session_id: str, expected_pane_id: Optional[str] = None) -> None:
         row = next((r for r in self.rows if r.session_id == session_id), None)
         if row is None or row.window_index is None:
             return self.say("that agent is already gone")
-        ok = tmuxctl.kill_window(self.cfg.tmux_session, row.window_index, self.cfg.tools.tmux)
-        if not ok:
-            return self.say("tmux would not close that window", role="warning")
+        if row.window_index == stage_mod.DECK_WINDOW:
+            # Window 0 is the deck's own: an agent shown beside it is closed by its pane alone.
+            closed = stage_mod.close_staged(self.cfg, tmux=self.cfg.tools.tmux,
+                                            expected_pane_id=expected_pane_id)
+            if not closed["ok"]:
+                return self.say(closed["message"], role="warning")
+        else:
+            ok = tmuxctl.kill_window(self.cfg.tmux_session, row.window_index, self.cfg.tools.tmux)
+            if not ok:
+                return self.say("tmux would not close that window", role="warning")
         try:
             events_mod.append_event(
                 self.cfg.events_file,
@@ -2169,7 +2180,8 @@ class SupervisorPane(KeepAlive, Widget):
             )
         except OSError as exc:
             self._log(exc)
-        self.say(f"closed window {row.window_index}")
+        self.say(f"closed {row.project or 'the agent'}" if row.window_index == stage_mod.DECK_WINDOW
+                 else f"closed window {row.window_index}")
         self.refresh_rows()
 
     def action_restart_session(self) -> None:

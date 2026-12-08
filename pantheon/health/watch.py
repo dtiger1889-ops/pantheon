@@ -78,6 +78,7 @@ EMPTY_CHECK_SECONDS = 60
 EMPTY_SHELLS = frozenset({"bash", "-bash", "sh", "dash", "zsh", "fish"})
 KEPT_WINDOWS = frozenset({"DECK", "QUEUE", "BUDGET", "ASSISTANT"})
 EMPTY_FMT = "#{pane_id}|#{pane_pid}|#{pane_dead}|#{window_activity}|#{pane_current_command}|#{window_name}"
+VIEW_FMT = "#{client_tty}|#{client_activity}|#{client_created}|#{session_name}|#{session_group}"
 
 # Lines in state/pantheon.log that mean a process could not get memory (2026-09-24..29).
 LOW_MEMORY_LINES = ("Resource temporarily unavailable",)
@@ -440,6 +441,7 @@ class Watcher:
         if now >= self.next_empty_check:
             self.next_empty_check = now + EMPTY_CHECK_SECONDS
             self.close_empty_panes()
+            self.detach_idle_views()
         if now >= self.next_sample:
             self.next_sample = now + self.h.sample_seconds
             sample = self.sampler(server.get("winpid"), handle_exe=self.h.handle_exe)
@@ -508,6 +510,62 @@ class Watcher:
                 log.info("closed empty pane %s (window %s), unchanged for %d min", pane, name, idle // 60)
                 closed.append(pane)
         return closed
+
+    def _views(self) -> Optional[list[tuple[str, int, int]]]:
+        """(tty, last input, attached at) for every view of this deck's session or its group;
+        None when tmux cannot be read. A view of another session never counts either way."""
+        cp = self.tmux("list-clients", "-F", VIEW_FMT)
+        if getattr(cp, "returncode", 1) != 0:
+            return None
+        own, views = self.cfg.tmux_session, []
+        for line in (cp.stdout or "").splitlines():
+            parts = line.strip().split("|")
+            if len(parts) != 5 or not parts[0]:
+                continue
+            tty, activity, created, session, group = parts
+            if own not in (session, group):
+                continue
+            try:
+                views.append((tty, int(activity), int(created)))
+            except ValueError:
+                continue
+        return views
+
+    def detach_idle_views(self) -> list[str]:
+        """Detach a view (tmux client) of this deck with no input for `detach_idle_view_minutes`
+        once another of its views has had input since. A view counts as used only when it had
+        input after it attached (tmux stamps a new view's activity with its attach time). A lone
+        view is never touched, so a desk left open to watch stays. Each target is re-read just
+        before its detach. Returns the ttys detached."""
+        minutes = self.h.detach_idle_view_minutes
+        if minutes <= 0:
+            return []
+        views = self._views()
+        if not views:
+            return []
+        limit, detached = minutes * 60, []
+
+        def eligible(tty: str, rows: list) -> Optional[int]:
+            # Stamps are whole seconds: input in the same second a view attached does not count,
+            # so such a view only counts once it has input in a later second (never an eviction
+            # by attaching alone).
+            mine = [a for t, a, _ in rows if t == tty]
+            if not mine or self.clock() - mine[0] < limit:
+                return None
+            used_since = any(a > mine[0] and a > c for t, a, c in rows if t != tty)
+            return mine[0] if used_since else None
+
+        for tty, _, _ in views:
+            activity = eligible(tty, views)
+            if activity is None:
+                continue
+            if eligible(tty, self._views() or []) != activity:
+                continue                       # gone, typed into, or no longer beside a used view
+            if getattr(self.tmux("detach-client", "-t", tty), "returncode", 1) == 0:
+                log.info("detached idle view %s, no input for %d min",
+                         tty, int(self.clock() - activity) // 60)
+                detached.append(tty)
+        return detached
 
     def record_hourly(self, server: dict, sample: dict) -> None:
         """Append one line to `state/health/handles-hourly.jsonl` for the first good sample in each
@@ -853,6 +911,16 @@ class Watcher:
         final = self.probe()
         if final == ANSWERED:
             self.on_stall(folder, now)
+            return
+        if final not in (TIMEOUT, NO_SERVER):
+            # The last probe could not run (process launch failed, unexpected error): that says
+            # nothing about whether tmux is frozen, and ending the server could kill every agent
+            # for nothing. Keep the capture, end nothing, and leave one miss short of a freeze so
+            # the next probe that fails to answer acts on it. last_freeze, last_auto_restart and
+            # left_frozen stay as they were; first_miss_at and the tmux log toggle stay on.
+            log.warning("the last probe before ending tmux could not run (%s); not restarting; "
+                        "the next probe decides", final)
+            self.misses = max(self.h.freeze_after_misses - 1, 0)
             return
         if final == NO_SERVER and self.last_answered is not None:
             # It died during the capture: save its exit evidence (exit record, Windows exit events,

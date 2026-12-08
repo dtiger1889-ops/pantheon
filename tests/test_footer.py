@@ -76,6 +76,17 @@ async def test_desk_width_uses_textuals_footer_without_the_palette_entry(tmp_pat
             assert footer.show_command_palette is False and footer.compact is True
 
 
+def test_the_owners_queue_view_gets_the_owner_setting_short_name():
+    from pantheon.queue.pane import phone_tab_name
+    default = config_mod.Config()
+    assert phone_tab_name(default, "My queue") == "Mine"
+    assert phone_tab_name(default, "Quick wins") == "Quick"
+    assert phone_tab_name(default, "Someday") == "Someday"
+    alex = config_mod.Config(owner={"queue_view": "Alex's list", "queue_short": "Alex"})
+    assert phone_tab_name(alex, "Alex's list") == "Alex"
+    assert phone_tab_name(alex, "My queue") == "My queue"
+
+
 @drives_the_screen
 async def test_phone_header_lists_every_tab_with_its_number_key(tmp_path):
     """ -- the phone header showed only the current tab. Now it lists all of them with the

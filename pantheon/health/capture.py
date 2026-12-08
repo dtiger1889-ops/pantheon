@@ -280,7 +280,18 @@ def _server_log_item(item, server_log: str) -> None:
         lines = tail(current, SERVER_LOG_TAIL_LINES) if current.exists() else []
         if len(lines) < SERVER_LOG_TAIL_LINES and prev.exists():
             lines = (tail(prev, SERVER_LOG_TAIL_LINES) + lines)[-SERVER_LOG_TAIL_LINES:]
-        return "\n".join(lines) + "\n" if lines else None
+        if not lines:
+            return None
+        # Say how old the log is: a log switched off days ago still has a tail to copy.
+        newest = current if current.exists() else prev
+        try:
+            mtime = newest.stat().st_mtime
+            age = max(0, int(datetime.now(timezone.utc).timestamp() - mtime))
+            written = datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            header = f"# log last written {written} ({age} s before this capture)"
+        except OSError:
+            header = "# log last-written time unknown"
+        return header + "\n" + "\n".join(lines) + "\n"
     item("tmux server log tail", "tmux-server-log-tail.txt", ITEM_CAP_SECONDS, server_log_tail)
 
 

@@ -383,7 +383,8 @@ def test_desk_cards_use_the_twelve_hour_clock_when_set(tmp_path):
             async with application.run_test(size=(200, 12)):
                 await application.workers.wait_for_complete()
                 card = application.query_one("#hud-window-card-claude", hud_app.ProviderCard)
-                return widget_text(application.query_one(f"#{card.id}-foot1"))
+                # The clock times (both resets) sit on the second foot line.
+                return widget_text(application.query_one(f"#{card.id}-foot2"))
         return await _go()
 
     foot24 = asyncio.run(_foot_text(cfg24))
@@ -416,23 +417,89 @@ def _mount_card(usage=None, hide=None, size=(60, 12)):
 
 
 def test_hide_drops_today_from_the_foot_line():
-    foot1, _foot2, _wk, _spark = _mount_card()
+    foot1, _foot2, _wk, _spark = _mount_card(size=(100, 12))
     assert "today" in foot1
-    foot1_hidden, _foot2, _wk, _spark = _mount_card(hide=["today"])
+    foot1_hidden, _foot2, _wk, _spark = _mount_card(hide=["today"], size=(100, 12))
     assert "today" not in foot1_hidden
 
 
 def test_hide_drops_burn_and_resets():
-    foot1, _f2, _wk, _spark = _mount_card(hide=["burn", "resets"])
-    assert "burn" not in foot1 and "resets " not in foot1
+    foot1, foot2, _wk, _spark = _mount_card(hide=["burn", "resets"])
+    assert "burn" not in foot1 and "resets " not in foot2
     assert "today" in foot1
+
+
+def test_card_always_shows_the_5h_and_weekly_reset():
+    """Both reset times on the card, every time."""
+    usage = dict(_picture()["claude"])
+    now = datetime.now(timezone.utc)
+    usage["five_hour_resets_at"] = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["seven_day_resets_at"] = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["batch"] = None
+    usage["context_pct"] = None          # memory would win over the countdown
+    _f1, foot2, _wk, _spark = _mount_card(usage=usage, size=(70, 12))
+    assert "5h " in foot2 and "(in " in foot2 and ("week resets" in foot2 or "wk " in foot2)
+
+
+def test_passed_5h_window_keeps_its_reset_time_and_unknown_week_says_so():
+    usage = dict(_picture()["claude"])
+    usage.pop("five_hour_resets_at", None)
+    usage.pop("seven_day_resets_at", None)
+    usage["five_hour_last_reset_at"] = "2026-11-17T19:43:00Z"
+    _f1, foot2, _wk, _spark = _mount_card(usage=usage, size=(70, 12))
+    assert "5h fresh" in foot2 and ("week resets unknown" in foot2 or "wk unknown" in foot2)
 
 
 def test_hide_drops_resets_in_runs_out_and_memory():
     usage = dict(_picture()["claude"])
     usage["context_pct"] = 40.0
-    _f1, foot2, _wk, _spark = _mount_card(usage=usage, hide=["resets_in", "runs_out", "memory"])
-    assert "resets in" not in foot2 and "runs out" not in foot2 and "memory" not in foot2
+    usage["five_hour_resets_at"] = (datetime.now(timezone.utc) + timedelta(hours=2)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    _f1, foot2, _wk, _spark = _mount_card(usage=usage, size=(120, 12))
+    assert "(in " in foot2                                  # the countdown shows by default
+    _f1, foot2, _wk, _spark = _mount_card(usage=usage, hide=["resets_in", "runs_out", "memory"],
+                                          size=(120, 12))
+    assert "(in " not in foot2 and "runs out" not in foot2 and "memory" not in foot2
+    assert "5h resets" in foot2
+
+
+def test_hide_resets_drops_both_reset_times():
+    _f1, foot2, _wk, _spark = _mount_card(hide=["resets"], size=(120, 12))
+    assert "resets" not in foot2 and "5h " not in foot2 and "wk " not in foot2
+
+
+def test_narrow_card_keeps_both_resets_by_shortening_them():
+    """Audit 2026-11-18 finding 1: a 90-column budget window leaves a card 38 columns."""
+    usage = dict(_picture()["claude"])
+    now = datetime.now(timezone.utc)
+    usage["five_hour_resets_at"] = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["seven_day_resets_at"] = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["batch"] = None
+    card = hud_app.ProviderCard("claude", usage)
+    for width in (38, 30):
+        line = card._foot2(width).plain
+        assert "5h " in line and "wk " in line, (width, line)
+    # Both windows already reset (audit rerun finding 1): still both, at 38 columns.
+    for key in ("five_hour_resets_at", "seven_day_resets_at"):
+        usage.pop(key)
+    usage["five_hour_last_reset_at"] = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["seven_day_last_reset_at"] = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = hud_app.ProviderCard("claude", usage)._foot2(38).plain
+    assert "5h fresh" in line and "wk fresh" in line, line
+
+
+def test_countdown_drops_before_memory_does():
+    """Audit 2026-11-18 finding 5."""
+    usage = dict(_picture()["claude"])
+    now = datetime.now(timezone.utc)
+    usage["five_hour_resets_at"] = (now + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["seven_day_resets_at"] = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usage["batch"] = None
+    usage["context_pct"] = 40.0
+    usage["burn_pct_per_hour"] = None
+    card = hud_app.ProviderCard("claude", usage)
+    line = card._foot2(60).plain
+    assert "5h resets" in line and "week resets" in line and "memory" in line, line
 
 
 # ---- caution colour when the budget runs out before the reset -
@@ -459,7 +526,7 @@ def test_burn_and_runs_out_get_the_caution_colour_when_the_limit_falls_inside_th
     warning = f"bold {theme.TOKENS['warning']}"
 
     assert _style_at(card._foot1(90), "40%/h") == warning
-    assert _style_at(card._foot2(90), runs_out) == warning
+    assert _style_at(card._foot2(120), runs_out) == warning
 
 
 def test_burn_and_runs_out_stay_plain_when_the_window_resets_first():
@@ -472,7 +539,7 @@ def test_burn_and_runs_out_stay_plain_when_the_window_resets_first():
     card = hud_app.ProviderCard("claude", usage)
 
     assert _style_at(card._foot1(90), "1%/h") == "bold"
-    assert _style_at(card._foot2(90), "after the reset") == "bold"
+    assert _style_at(card._foot2(120), "after the reset") == "bold"
 
 
 def test_hide_week_hides_the_weekly_gauge_row():

@@ -928,3 +928,87 @@ def test_enter_opens_the_actions_picker_at_narrow_width(tmp_path):
     is_pick, screens = asyncio.run(drive())
     assert is_pick is True
     assert screens == 1
+
+
+STAGED_WINDOW = TmuxWindow(
+    index=0, name="hiking_log_v2", command="node", path=CWD, pane_id="%3", session="pantheon"
+)
+
+
+def _drive_kill_of_staged(tmp_path, monkeypatch, record):
+    """Open `k` on an agent shown beside the deck (it reports window 0), answer yes."""
+    import subprocess
+    from pantheon import tmuxctl
+    from pantheon import stage as stage_mod
+
+    calls = []
+    killed = []
+    monkeypatch.setattr(tmuxctl, "kill_window", lambda *a, **k: killed.append(a) or True)
+    monkeypatch.setattr(
+        tmuxctl, "run", lambda *a, **k: calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
+    cfg = make_config(tmp_path)
+    if record:
+        stage_mod._write(cfg, stage_mod.Staged("%3", "hiking_log_v2", "abc12345deadbeef"))
+    app = SupervisorApp(cfg=cfg, window_source=lambda: [STAGED_WINDOW])
+    seen = {}
+
+    async def drive():
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            seen["question"] = (str(app.screen.query_one("#question", Static).content)
+                                if len(app.screen_stack) > 1 else "")
+            await pilot.press("y")
+            await pilot.pause()
+            seen["status"] = str(app.query_one("#status", Static).content)
+
+    asyncio.run(drive())
+    return cfg, calls, killed, seen
+
+
+def test_closing_the_agent_shown_beside_the_deck_never_kills_window_0(tmp_path, monkeypatch):
+    from pantheon import stage as stage_mod
+
+    cfg, calls, killed, seen = _drive_kill_of_staged(tmp_path, monkeypatch, record=True)
+
+    assert killed == []                                          # window 0 is the deck's: never killed
+    assert ("kill-pane", "-t", "%3") in [c[:3] for c in calls]   # only the agent's own pane
+    assert "window 0" not in seen["question"]
+    assert "shown beside the deck" in seen["question"]
+    assert stage_mod.current(cfg) is None                        # the stage record was cleared
+
+
+def test_closing_a_window_0_row_with_no_stage_record_refuses(tmp_path, monkeypatch):
+    cfg, calls, killed, seen = _drive_kill_of_staged(tmp_path, monkeypatch, record=False)
+
+    assert killed == []
+    assert not [c for c in calls if c and c[0] in ("kill-pane", "kill-window")]
+
+
+def test_confirming_a_close_never_kills_an_agent_staged_after_the_question(tmp_path, monkeypatch):
+    import subprocess
+    from pantheon import tmuxctl
+    from pantheon import stage as stage_mod
+
+    calls = []
+    monkeypatch.setattr(tmuxctl, "kill_window", lambda *a, **k: True)
+    monkeypatch.setattr(
+        tmuxctl, "run", lambda *a, **k: calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
+    cfg = make_config(tmp_path)
+    stage_mod._write(cfg, stage_mod.Staged("%3", "hiking_log_v2", "abc12345deadbeef"))
+    app = SupervisorApp(cfg=cfg, window_source=lambda: [STAGED_WINDOW])
+
+    async def drive():
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("k")
+            await pilot.pause()
+            # between the question and the answer, another agent (B) is staged
+            stage_mod._write(cfg, stage_mod.Staged("%8", "other_agent", "feed0000feed0000"))
+            await pilot.press("y")
+            await pilot.pause()
+
+    asyncio.run(drive())
+    assert not [c for c in calls if c and c[0] == "kill-pane"]
+    assert stage_mod.current(cfg).pane_id == "%8"
