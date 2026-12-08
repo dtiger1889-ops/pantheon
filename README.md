@@ -19,7 +19,7 @@ If an agent is helping with setup, ask it: "Read this README and pantheon.exampl
 - **THE PIT**: every Claude Code session and Codex job, two lines each at desk width: its title, then one state word (working, blocked, waiting, done, idle) with provider, project, age and what it is doing in plain words. `done` turns to `idle` once you've looked at it, and `f` swaps to a column table. Sessions waiting on you are flagged from Claude Code's own hook events, not guessed from silence. Jump to, answer, kill, or hand off any session from its row.
 - **Sessions**: your projects with their running and finished conversations. Start a new session with the model, effort and permission mode already set, or schedule one for later.
 - **Queue**: your task list read straight from an Obsidian vault (task notes plus a `.base` file for the tabs), or from a plain Markdown folder. Pick a task and launch an agent on it with a briefing built from the note.
-- **Budget**: 5-hour and weekly usage, burn rate, time to the limit and cost per day, built from local logs and Claude Code's status line. No reverse-engineered API calls. `U` opens a planning page that lays queue rows against both limits.
+- **Budget**: 5-hour and weekly usage, burn rate, time to the limit and cost per day, built from local logs and Claude Code's status line. By default it also reads your account's own usage from Anthropic's usage endpoint, the undocumented one Claude Code itself calls, with the login Claude Code already saved on your PC (at most one request every few minutes; the token is never logged or stored). `[usage] account_read = false` in `pantheon.toml` turns that off. `U` opens a planning page that lays queue rows against both limits.
 - **Assistant**: an always-on session pinned in its own window, reachable from your phone through Claude's Remote Control, and optionally by voice through a Home Assistant voice puck (`docs/voice-endpoint.md`).
 - **Tip line**: at desk width, one row above the key strip names a key that works right now but isn't on the strip. `[deck] tips = false` hides it.
 
@@ -127,7 +127,7 @@ Tests: `.venv/bin/python -m pytest -q`
 
 - The tmux server has frozen a few times under MSYS2 during window resizes and restarts. The cause isn't known yet; the watcher saves a diagnostic capture and restarts the server when it stops answering.
 - Codex's interactive screen doesn't run under MSYS2 ([openai/codex#6994](https://github.com/openai/codex/issues/6994)), so Codex runs headless or in a separate Windows Terminal window.
-- The limit governor, the planning card, answering permission prompts from the deck, and the assistant window are built but not yet tested in daily use. The governor ships switched off.
+- The limit governor, the planning card and answering permission prompts from the deck are built but not yet tested in daily use. The governor ships switched off.
 - Handing a session off to the other agent depends on two helper scripts that aren't included yet, so that path reports it couldn't run.
 - The queue's tabs expect the task fields `next`, `agent`, `tier`, `status` and `complexity`. A different schema means editing `pantheon/queue/filters.py`.
 
