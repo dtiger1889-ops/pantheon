@@ -143,6 +143,10 @@ reply_wait_seconds = 90      # how long the puck waits for the answer (capped at
 max_reply_chars = 700        # longer answers are cut at a sentence; the rest stays in the Claude app
 pc_voice = "AvaNeural"       # Home Assistant Cloud voice for answers played on this PC
 ha_voice = "AvaNeural"       # ... and for answers played on a Home Assistant speaker
+unlock_lock = "lock.pantheon"  # the Home Assistant lock "Hey Google, unlock Pantheon" opens; while it
+                             # reads unlocked (and changed under unlock_minutes ago) spoken turns are
+                             # tagged "unlocked" and may text, email, pay or delete. "" = feature off
+unlock_minutes = 10          # how long after it opens that spoken turns still count as unlocked
 
 [voice.speak_on]             # optional: where a puck's answer plays instead of the puck itself, by the
                              # puck's Home Assistant name (needs the agent Instructions line in

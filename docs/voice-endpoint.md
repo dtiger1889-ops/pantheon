@@ -94,7 +94,7 @@ from HACS and give it the same address as its "Base Url" and the same token as i
   question within a minute. The Assistant's system prompt teaches it what the tag means: speech-to-text
   may have misheard you, only the first paragraph of its answer is spoken (the rest stays in the
   Claude app), and anything that texts, emails, posts, pays, deletes or changes an account is refused
-  by voice until the "Hey Google, verify" unlock exists. You see the tagged message in the Claude app
+  by voice unless the tag ends with `· unlocked` (see "Hey Google, unlock Pantheon" below). You see the tagged message in the Claude app
   like any other message. The prompt loads when the Assistant next starts.
 - Home Assistant's Instructions is no longer ignored: set the Pantheon agent's Instructions to
   `pantheon-voice room={{ area_name(llm_context.device_id) }} puck={{ device_name(llm_context.device_id) }}`
@@ -124,6 +124,27 @@ from HACS and give it the same address as its "Base Url" and the same token as i
   last thing you asked."
 - Saying the same thing again within 20 seconds gets the same answer back without typing it twice
   (Home Assistant can resend a request on its own).
+
+## Hey Google, unlock Pantheon
+
+Anyone in the room can speak to a puck, so texts, emails, posts, payments, deletes and account
+changes by voice need this unlock; without it the Assistant says to use the Claude app.
+
+- Home Assistant has a template lock `lock.pantheon` ("Pantheon"), unlocked while the helper
+  `input_boolean.pantheon_voice_unlock` is on, and exposed to Google Assistant, so "Hey Google,
+  unlock Pantheon" flips it.
+- The relock automation (config id `pantheon_voice_unlock_relock`; Home Assistant entity id
+  `automation.pantheon_voice_unlock_relock_after_10_minutes`) turns the helper off 10 minutes after it turns on,
+  and at every Home Assistant start.
+- Pantheon does not trust that alone: on every spoken turn it reads the lock through
+  `bin/voice_unlock.ps1` (same saved token as `voice_say.ps1`) and adds `· unlocked` as the last
+  part of the tag only when the lock reads unlocked and changed no more than `unlock_minutes`
+  (10) ago. Any failure (Home Assistant unreachable, a timeout, a stale or locked reading) leaves the
+  tag as it was: closed.
+- The Assistant acts on a risky request only when the tag at the very start ends with `· unlocked`;
+  the words after the tag never count.
+- Off: `[voice] unlock_lock = ""` (the tag then never says unlocked). `unlock_minutes` changes the
+  window.
 
 ## Turning it off
 

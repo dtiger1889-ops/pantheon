@@ -11,7 +11,10 @@ The order, and who does each part:
      -- its conversation id, folder and window name -- and the same for Codex. Nothing is ended
      until every Claude session is between turns (idle, or waiting on the user); the waiter says
      which ones it is still waiting for and can be cancelled (Ctrl+C in a shell, Esc on the deck's
-     wait screen, `pantheon/restart.py`). Fail closed: a Claude window with no known conversation
+     wait screen, `pantheon/restart.py`). A `quiet` session (silent for 10+ minutes) does not
+     block the wait, but nothing is ended until the user says yes to it by name: a terminal prompt,
+     a second confirm on the deck (it passes its yes in `PANTHEON_RESTART_SILENT_OK`), and no
+     way to ask = stop (decision 2026-12-08). Fail closed: a Claude window with no known conversation
      id, or a snapshot that will not write, stops the restart before anything is ended.
   2. the detached part (`run`, started with `setsid nohup` so it outlives the tmux server it
      ends): running headless Codex jobs are moved into a holding tmux session so they keep
@@ -70,7 +73,8 @@ POLL_SECONDS = 2.0
 # Claude sitting at its prompt or on a question for the user (spec: "idle or waiting on the user").
 # `quiet` = no sign of life for 10+ minutes (supervisor/state.py QUIET_AFTER_SECONDS) -- not a
 # turn the deck can see in progress, and treating it as busy would block the restart forever
-# on one stale row.
+# on one stale row. It no longer goes ahead silently: `silent()` names each one and `prepare`
+# needs the user's yes before anything is ended (decision 2026-12-08).
 SETTLED = {AgentStatus.WAITING_INPUT, AgentStatus.BLOCKED_PERMISSION, AgentStatus.IDLE,
            AgentStatus.QUIET, AgentStatus.PARKED, AgentStatus.RESUME_FAILED}
 # A session that has only reported its start (a fresh or just-resumed window at its prompt) is
@@ -163,6 +167,20 @@ def label(row: AgentState) -> str:
 def waiting_on(rows: Iterable[AgentState], session: str) -> list[AgentState]:
     """The Claude sessions a full restart still has to wait for."""
     return [r for r in claude_rows(rows, session) if is_busy(r)]
+
+
+SILENT_OK_ENV = "PANTHEON_RESTART_SILENT_OK"
+
+
+def silent(rows: Iterable[AgentState], session: str) -> list[AgentState]:
+    """Claude sessions that were working and have shown no sign of life for 10+ minutes: they
+    need the user's yes before a full restart ends them (decision 2026-12-08)."""
+    return [r for r in claude_rows(rows, session) if r.status == AgentStatus.QUIET]
+
+
+def approved_silent_ids() -> set[str]:
+    """Conversation ids he already said yes to (comma-separated in `PANTHEON_RESTART_SILENT_OK`)."""
+    return {p.strip() for p in os.environ.get(SILENT_OK_ENV, "").split(",") if p.strip()}
 
 
 # --------------------------------------------------------------------------- the snapshot
@@ -263,10 +281,13 @@ def wait_until_settled(cfg: config_mod.Config, rows_source: Callable[[], list[Ag
 
 def prepare(cfg: config_mod.Config, wait: bool = True,
             rows_source: Optional[Callable[[], list[AgentState]]] = None,
-            say: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep) -> int:
+            say: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep,
+            confirm: Optional[Callable[[list[str]], bool]] = None) -> int:
     """Step 1: wait, then write the snapshot. 0 = ready to end everything; anything else = stop,
     nothing was ended. `wait=False` (the deck already waited on its own screen): a session that
-    started a turn since then stops the restart instead of being waited on invisibly."""
+    started a turn since then stops the restart instead of being waited on invisibly. Silent
+    (quiet) sessions not already approved need a yes: `confirm(labels)` asks; None = no way to
+    ask, so stop (4)."""
     source = rows_source or (lambda: current_rows(cfg))
     try:
         # The Assistant's saved id follows a `/clear` inside it; bring the record up to date
@@ -296,6 +317,36 @@ def prepare(cfg: config_mod.Config, wait: bool = True,
     if problems:
         say("not restarting, nothing was ended: " + "; ".join(problems))
         return 2
+    approved = approved_silent_ids()
+    unasked = [r for r in silent(rows, cfg.tmux_session) if r.session_id not in approved]
+    if unasked:
+        labels = [label(r) for r in unasked]
+        if confirm is None:
+            say("not restarting, nothing was ended: these sessions have been silent for 10+ minutes "
+                "and need your yes first: " + "; ".join(labels))
+            return 4
+        if not confirm(labels):
+            say("not restarting, nothing was ended: you said no to restarting these silent sessions: "
+                + "; ".join(labels))
+            return 4
+        # The yes was given on the list shown; the world may have moved while it was asked.
+        rows = source()
+        busy = waiting_on(rows, cfg.tmux_session)
+        if busy:
+            say("not restarting, nothing was ended: these sessions started a turn: "
+                + "; ".join(label(r) for r in busy))
+            return 3
+        shown = {r.session_id for r in unasked}
+        newly = [r for r in silent(rows, cfg.tmux_session)
+                 if r.session_id not in approved_silent_ids() and r.session_id not in shown]
+        if newly:
+            say("not restarting, nothing was ended: these sessions went silent while you were "
+                "deciding (newly silent, they need their own yes): " + "; ".join(label(r) for r in newly))
+            return 4
+        snapshot, problems = build_snapshot(cfg, rows)
+        if problems:
+            say("not restarting, nothing was ended: " + "; ".join(problems))
+            return 2
     try:
         path = write_snapshot(cfg, snapshot)
     except OSError as exc:
@@ -617,6 +668,16 @@ def run_after_freeze(cfg: config_mod.Config, run: Optional[Callable] = None,
 # --------------------------------------------------------------------------- command line
 
 
+def _ask_on_terminal(labels: list[str]) -> bool:
+    """Name each silent session, then ask. Only `y` / `yes` is a yes; EOF and Ctrl+C are no."""
+    for text in labels:
+        print(f"pantheon: silent for 10+ minutes: {text}", flush=True)
+    try:
+        return input("restart them anyway? [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m pantheon.fullrestart")
     sub = parser.add_subparsers(dest="step", required=True)
@@ -629,7 +690,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     cfg = with_session_override(config_mod.load())
     if args.step == "prepare":
-        return prepare(cfg, wait=not args.no_wait, say=lambda m: print(f"pantheon: {m}", flush=True))
+        return prepare(cfg, wait=not args.no_wait, say=lambda m: print(f"pantheon: {m}", flush=True),
+                       confirm=_ask_on_terminal if sys.stdin.isatty() else None)
     if args.step == "run":
         return run_restart(cfg)
     if args.step == "reopen":

@@ -420,3 +420,45 @@ def test_no_restart_when_the_staged_session_will_not_move(tmp_path, monkeypatch)
                         lambda cfg, tmux=None: {"ok": False, "action": "none", "message": "stuck"})
     assert restart_mod.run_restart(cfg, run=lambda *a, tmux=None: ran.append(a)) is False
     assert ran == []
+
+
+# ---- silent sessions need a yes (decision 2026-12-08: list silent sessions and ask first)
+
+
+def test_launcher_line_carries_the_approved_silent_ids_only_when_given(tmp_path):
+    from pantheon import config as config_mod
+    cfg = config_mod.Config(state_dir=str(tmp_path / "state"))
+    plain = restart_mod.launcher_line(cfg, everything=True, root=tmp_path / "c")
+    assert "PANTHEON_RESTART_SILENT_OK" not in plain
+    line = restart_mod.launcher_line(cfg, everything=True, root=tmp_path / "c", silent_ok=["a", "b"])
+    assert "PANTHEON_RESTART_SILENT_OK=a,b " in line
+    assert line.startswith("PANTHEON_SESSION=pantheon ")
+
+
+def _drive_silent(tmp_path, fake, keys):
+    import asyncio
+    from pantheon.models import AgentStatus
+    rows = [_busy_row(status=AgentStatus.QUIET, sid="quiet-1", name="garden_notes")]
+    app, seen, drive = _drive_restart_all(tmp_path, fake, lambda: rows, keys)
+    asyncio.run(drive())
+    return seen
+
+
+def test_a_silent_session_after_the_wait_asks_a_second_time(tmp_path, fake):
+    seen = _drive_silent(tmp_path, fake, [])
+    assert isinstance(seen["screen"], Confirm) and seen["screen"].question == restart_mod.CONFIRM_SILENT
+    assert seen["screen"].danger
+    assert fake.calls == []
+
+
+def test_silent_confirm_yes_runs_the_restart_with_the_id(tmp_path, fake):
+    seen = _drive_silent(tmp_path, fake, ["y"])
+    assert len(fake.calls) == 1
+    assert "PANTHEON_RESTART_SILENT_OK=quiet-1 " in fake.calls[0][2]
+    assert seen["status"] == restart_mod.STARTED_ALL
+
+
+def test_silent_confirm_no_runs_nothing(tmp_path, fake):
+    seen = _drive_silent(tmp_path, fake, ["n"])
+    assert fake.calls == []
+    assert seen["status"] == restart_mod.CANCELLED

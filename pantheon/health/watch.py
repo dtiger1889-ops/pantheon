@@ -831,6 +831,9 @@ class Watcher:
             return
         if fullrestart.waiting_on(rows, self.cfg.tmux_session):
             return
+        # A silent (quiet) session needs a yes and nobody is here to give it (decision 2026-12-08).
+        if fullrestart.silent(rows, self.cfg.tmux_session):
+            return
         if not self.clients_idle():
             return
         self.planned_restart(handles)

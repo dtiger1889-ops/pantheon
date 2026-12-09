@@ -31,7 +31,7 @@ import logging
 import os
 import shlex
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
@@ -62,6 +62,8 @@ CONFIRM_ALL_1_BODY = ("waits until every session is between turns; open shells a
 # added to the "everything" question only while an editor is open -- that restart is the one
 # thing that ends it, so it must never do so silently.
 CONFIRM_ALL_EDITOR = "; your open editor ({name}) closes too -- save it first"
+# decision 2026-12-08: list silent sessions and ask first
+CONFIRM_SILENT = "these sessions have been silent for 10+ minutes -- restart them anyway?"
 WAIT_TITLE = "waiting for these sessions to finish their turn"
 WAIT_HINT = "Esc cancels -- nothing has been ended yet"
 STARTED_DECK = "restarting the deck, queue and budget windows -- agents keep running"
@@ -78,7 +80,7 @@ QUIT_KEPT = "kept this window open"
 
 
 def launcher_line(cfg: config_mod.Config, everything: bool = False,
-                  root: Optional[Path] = None) -> str:
+                  root: Optional[Path] = None, silent_ok: Iterable[str] = ()) -> str:
     """The shell line `run-shell -b` hands to the tmux server. `root` is the checkout this code
     was started from (the deck runs `python -m pantheon.deck` with its cwd set to it by
     bin/pantheon), so a restart always restarts the same copy of Pantheon that asked for it.
@@ -91,6 +93,10 @@ def launcher_line(cfg: config_mod.Config, everything: bool = False,
     # (fail closed) if a session started a turn since, instead of waiting where nobody sees it.
     flags = "--restart --all --ready" if everything else "--restart"
     env = f"PANTHEON_SESSION={shlex.quote(cfg.tmux_session)}"
+    ids = [i for i in silent_ok if i]
+    if ids:
+        # his yes to these silent sessions; bin/pantheon's `fullrestart prepare` child inherits it
+        env += f" {full_mod.SILENT_OK_ENV}={shlex.quote(','.join(ids))}"
     state_dir = os.environ.get("PANTHEON_STATE_DIR")
     if state_dir:
         env += f" PANTHEON_STATE_DIR={shlex.quote(state_dir)}"
@@ -99,7 +105,7 @@ def launcher_line(cfg: config_mod.Config, everything: bool = False,
 
 
 def run_restart(cfg: config_mod.Config, everything: bool = False,
-                run: Optional[Callable] = None) -> bool:
+                run: Optional[Callable] = None, silent_ok: Iterable[str] = ()) -> bool:
     """Hand the restart to the tmux server. True when tmux accepted the job (the restart itself
     happens after this returns -- and, for the deck, after this process is gone)."""
     # a session staged beside the deck lives in window 0, and the launcher's
@@ -110,7 +116,7 @@ def run_restart(cfg: config_mod.Config, everything: bool = False,
     if not released.get("ok"):
         log.warning("restart stopped: %s", released.get("message"))
         return False
-    line = launcher_line(cfg, everything)
+    line = launcher_line(cfg, everything, silent_ok=silent_ok)
     log.info("restart requested (%s): %s", "everything" if everything else "deck windows", line)
     try:
         result = (run or tmuxctl.run)("run-shell", "-b", line, tmux=cfg.tools.tmux)
@@ -229,7 +235,22 @@ def ask(app, cfg: config_mod.Config, say: Callable[[str, Optional[str]], None],
     def waited(ready: Optional[bool]) -> None:
         if not ready:
             return say(CANCELLED, None)
-        if run_restart(cfg, everything=True, run=run):
+        try:
+            quiet = full_mod.silent((rows_source or _full_rows)(cfg), cfg.tmux_session)
+        except Exception as exc:
+            log.exception("could not read the sessions after the wait")
+            return say(NOT_ALL.format(why=f"could not read the sessions ({exc})"), "warning")
+        if quiet:
+            ids = [r.session_id for r in quiet]
+            body = "\n".join(full_mod.label(r) for r in quiet)
+            return app.push_screen(Confirm(CONFIRM_SILENT, yes_label="Yes, restart them (y)",
+                                           body=body, danger=True), lambda sure: go(sure, ids))
+        go(True, [])
+
+    def go(sure: Optional[bool], ids: list) -> None:
+        if not sure:
+            return say(CANCELLED, None)
+        if run_restart(cfg, everything=True, run=run, silent_ok=ids):
             say(STARTED_ALL, None)
         else:
             failed()

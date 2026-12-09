@@ -743,6 +743,14 @@ def test_planned_restart_when_handles_high_agents_idle_and_nobody_typing(tmp_pat
     assert rig.alerts[-1] == "Pantheon restarted as planned: 1 of 1 sessions back"
 
 
+def test_no_planned_restart_while_a_session_is_silent(tmp_path):
+    """Nobody is there to say yes to a quiet session (decision 2026-12-08)."""
+    rig = _planned_rig(tmp_path, rows=[_row(), _row(sid="s-2", status=AgentStatus.QUIET, window=4)])
+    rig.w.cycle()
+    assert _restarts(rig) == []
+    assert not any("Planned restart" in a for a in rig.alerts)
+
+
 def test_no_planned_restart_while_an_agent_is_mid_turn(tmp_path):
     rig = _planned_rig(tmp_path, rows=[_row(), _row(sid="s-2", status=AgentStatus.WORKING, window=4)])
     rig.w.cycle()

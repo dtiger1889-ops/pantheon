@@ -348,3 +348,120 @@ def test_reopen_step_gives_up_when_pantheon_never_came_back(tmp_path):
                               sleep=lambda s: None, wait_seconds=2)
     assert "did not come back" in result["error"] and result["failed"][0]["session_id"] == "s-1"
     assert full.result_message(result)[1] is True
+
+
+# --------------------------------------------------------------------------- silent sessions need a yes
+# decision 2026-12-08: list silent sessions and ask first
+
+
+def test_silent_is_the_quiet_claude_rows_only():
+    rows = [_row("q", AgentStatus.QUIET), _row("i", AgentStatus.IDLE), _row("w", AgentStatus.WAITING_INPUT),
+            _row("c", AgentStatus.QUIET, provider="codex", name="codex:x")]
+    assert [r.session_id for r in full.silent(rows, "pantheon")] == ["q"]
+
+
+def test_prepare_without_a_way_to_ask_stops_on_a_silent_session(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    said = []
+    code = full.prepare(cfg, rows_source=lambda: [_row("q", AgentStatus.QUIET)], say=said.append,
+                        sleep=lambda s: None)
+    assert code == 4 and not full.snapshot_path(cfg).exists()
+    assert "nothing was ended" in said[-1] and "need your yes first" in said[-1]
+    assert "garden_notes" in said[-1]
+
+
+def test_prepare_asks_and_a_no_ends_nothing(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    said, asked = [], []
+    code = full.prepare(cfg, rows_source=lambda: [_row("q", AgentStatus.QUIET)], say=said.append,
+                        sleep=lambda s: None, confirm=lambda labels: asked.append(labels) or False)
+    assert code == 4 and not full.snapshot_path(cfg).exists()
+    assert "you said no to restarting these silent sessions" in said[-1]
+    assert asked == [[full.label(_row("q", AgentStatus.QUIET))]]
+    assert "garden_notes" in asked[0][0]
+
+
+def test_prepare_asks_and_a_yes_goes_ahead(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    asked = []
+    code = full.prepare(cfg, rows_source=lambda: [_row("q", AgentStatus.QUIET)], say=lambda m: None,
+                        sleep=lambda s: None, confirm=lambda labels: asked.append(labels) or True)
+    assert code == 0 and full.read_snapshot(cfg)["claude"][0]["session_id"] == "q"
+    assert asked and "garden_notes" in asked[0][0]
+
+
+def test_an_already_approved_silent_id_is_not_asked_about(tmp_path, monkeypatch):
+    monkeypatch.setenv("PANTHEON_RESTART_SILENT_OK", "zzz, q")
+    assert full.approved_silent_ids() == {"zzz", "q"}
+    cfg = _cfg(tmp_path)
+    asked = []
+    code = full.prepare(cfg, rows_source=lambda: [_row("q", AgentStatus.QUIET)], say=lambda m: None,
+                        sleep=lambda s: None, confirm=lambda labels: asked.append(labels) or False)
+    assert code == 0 and asked == []
+
+
+def test_settled_sessions_are_never_asked_about(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    asked = []
+    rows = [_row("a", AgentStatus.WAITING_INPUT), _row("b", AgentStatus.IDLE, window=4, name="two")]
+    code = full.prepare(cfg, rows_source=lambda: rows, say=lambda m: None, sleep=lambda s: None,
+                        confirm=lambda labels: asked.append(labels) or False)
+    assert code == 0 and asked == []
+
+
+# --------------------------------------------------------------------------- the yes is checked against fresh rows
+
+
+def _two_sessions(state):
+    a = _row("a", AgentStatus.QUIET)
+    b = _row("b", AgentStatus.QUIET if state["b_quiet"] else AgentStatus.IDLE, window=4, name="two")
+    return [a, b]
+
+
+def test_a_session_gone_quiet_while_the_yes_was_asked_stops_the_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    state, said, asked = {"b_quiet": False}, [], []
+
+    def confirm(labels):
+        asked.append(labels)
+        state["b_quiet"] = True          # B goes silent while the person is deciding
+        return True
+
+    code = full.prepare(cfg, rows_source=lambda: _two_sessions(state), say=said.append,
+                        sleep=lambda s: None, confirm=confirm)
+    assert code == 4 and not full.snapshot_path(cfg).exists()
+    assert "two" in said[-1] and "newly silent" in said[-1]
+    assert len(asked) == 1 and "two" not in asked[0][0]
+
+
+def test_an_unchanged_world_after_the_yes_still_writes_the_snapshot(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    state = {"b_quiet": False}
+    code = full.prepare(cfg, rows_source=lambda: _two_sessions(state), say=lambda m: None,
+                        sleep=lambda s: None, confirm=lambda labels: True)
+    assert code == 0 and full.snapshot_path(cfg).exists()
+
+
+def test_a_session_that_started_a_turn_while_the_yes_was_asked_stops_the_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("PANTHEON_RESTART_SILENT_OK", raising=False)
+    cfg = _cfg(tmp_path)
+    state, said = {"busy": False}, []
+
+    def rows():
+        b = _row("b", AgentStatus.WORKING if state["busy"] else AgentStatus.IDLE, window=4, name="two")
+        b.last_action = "Bash" if state["busy"] else "turn done"
+        return [_row("a", AgentStatus.QUIET), b]
+
+    def confirm(labels):
+        state["busy"] = True
+        return True
+
+    code = full.prepare(cfg, rows_source=rows, say=said.append, sleep=lambda s: None, confirm=confirm)
+    assert code == 3 and not full.snapshot_path(cfg).exists()
+    assert "started a turn" in said[-1]

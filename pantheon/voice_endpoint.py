@@ -67,7 +67,10 @@ ORIGIN_VALUE = re.compile(r"[\w][\w .'&/-]*")   # a room or puck name; an unfill
 REPLY_WINDOW_SECONDS = 60     # a spoken follow-up this soon after a question is marked "reply"
 ENTITY_ID =re.compile(r"media_player\.[a-z0-9_]+")
 SAY_SCRIPT = PROJECT_ROOT / "bin" / "voice_say.ps1"
+UNLOCK_SCRIPT = PROJECT_ROOT / "bin" / "voice_unlock.ps1"
 POWERSHELL = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+UNLOCK_ENTITY = re.compile(r"lock\.[a-z0-9_]+")
+UNLOCK_FUTURE_SLACK_SECONDS = 5    # a lock change this far ahead of the clock is not believed
 SPOOL_MAX_AGE_SECONDS = 600   # a words file no player picked up in ten minutes is removed
 SAY_START_WAIT_SECONDS = 25   # Home Assistant makes the audio, the PC fetches it: a few seconds
 SAY_DONE_WAIT_SECONDS = 150   # a spoken question of up to max_reply_chars, played to the end
@@ -128,6 +131,8 @@ class Settings:
     speak_on: tuple = ()              # (puck name lowercased, "pc" | "puck" | a media_player entity)
     pc_voice: str = "AvaNeural"       # Home Assistant Cloud voice played on this PC ("pc")
     ha_voice: str = "AvaNeural"       # the same, for a media_player target
+    unlock_lock: str = "lock.pantheon"   # Home Assistant lock "Hey Google, unlock Pantheon" opens; "" = off
+    unlock_minutes: int = 10          # how long after it opened that spoken turns still count as unlocked
     networks: tuple = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
@@ -172,6 +177,8 @@ class Settings:
                 speak_on=tuple(routes),
                 pc_voice=str(raw.get("pc_voice", d.pc_voice)).strip() or d.pc_voice,
                 ha_voice=str(raw.get("ha_voice", d.ha_voice)).strip() or d.ha_voice,
+                unlock_lock=str(raw.get("unlock_lock", d.unlock_lock)).strip(),
+                unlock_minutes=max(1, int(raw.get("unlock_minutes", d.unlock_minutes))),
             )
         except ValueError as exc:
             raise ValueError(f"[voice] has a value that can't be used: {exc}") from None
@@ -270,12 +277,14 @@ def voice_origin(messages) -> tuple[str, str]:
     return "", ""
 
 
-def voice_tag(origin: tuple[str, str], reply: bool = False) -> str:
+def voice_tag(origin: tuple[str, str], reply: bool = False, unlocked: bool = False) -> str:
     """The short tag in front of each spoken turn: `[voice · Kitchen (PuckA)]`, `[voice]` when the
-    line gave nothing usable, and `· reply` when the words answer the Assistant's own question."""
+    line gave nothing usable, `· reply` when the words answer the Assistant's own question, and a
+    last `· unlocked` while "Hey Google, unlock Pantheon" is open."""
     room, puck = origin
     where = f"{room} ({puck})" if room and puck else room or puck
-    return "[" + " · ".join(p for p in ("voice", where, "reply" if reply else "") if p) + "]"
+    parts = ("voice", where, "reply" if reply else "", "unlocked" if unlocked else "")
+    return "[" + " · ".join(p for p in parts if p) + "]"
 
 
 def _clean(heard) -> str:
@@ -345,6 +354,42 @@ def _player_env() -> dict:
         env.setdefault("TEMP", f"{env['LOCALAPPDATA']}/Temp")
         env.setdefault("TMP", env["TEMP"])
     return env
+
+
+def unlock_open(settings: Settings, run=subprocess.run, now: Optional[datetime] = None) -> bool:
+    """True only while Home Assistant's unlock lock reads "unlocked" and it changed no more than
+    `unlock_minutes` ago (the Pantheon-side timer: it holds even if the Home Assistant relock
+    automation fails). Every other outcome is closed. Logs outcomes, never any request words."""
+    entity = settings.unlock_lock
+    if not entity:
+        return False
+    if not UNLOCK_ENTITY.fullmatch(entity):
+        log.info("voice: unlock closed, %r is not a lock entity", entity)
+        return False
+    args = [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", _windows_path(UNLOCK_SCRIPT),
+            "-Entity", entity]
+    try:
+        done = run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                   env=_player_env())
+        if done.returncode != 0:
+            log.info("voice: unlock closed, the lock check exited %s", done.returncode)
+            return False
+        data = json.loads(done.stdout)
+        if data.get("state") != "unlocked":
+            return False
+        changed = datetime.fromisoformat(str(data["last_changed"]))
+    except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.info("voice: unlock closed, the lock check failed (%s)", type(exc).__name__)
+        return False
+    if changed.tzinfo is None:
+        return False
+    age = ((now or datetime.now(timezone.utc)) - changed).total_seconds()
+    # The window ends the slack early, so a Home Assistant clock up to the slack ahead of this PC
+    # still closes within unlock_minutes of real time.
+    if -UNLOCK_FUTURE_SLACK_SECONDS <= age <= settings.unlock_minutes * 60 - UNLOCK_FUTURE_SLACK_SECONDS:
+        return True
+    log.info("voice: unlock closed, the lock opened %.0f s ago", age)
+    return False
 
 
 def sweep_players(popen=subprocess.Popen) -> bool:
@@ -484,8 +529,10 @@ class Voice:
     def __init__(self, cfg: config_mod.Config, settings: Settings, port,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
                  now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), check_every: float = 1.0,
-                 speaker: Optional[Callable[..., bool]] = None):
+                 speaker: Optional[Callable[..., bool]] = None,
+                 unlock: Optional[Callable[[], bool]] = None):
         self.cfg, self.settings, self.port = cfg, settings, port
+        self.unlock = unlock or (lambda: unlock_open(settings))
         self.clock, self.sleep, self.now, self.check_every = clock, sleep, now, check_every
         spool = Path(cfg.state_dir) / "voice_say"
         self.speaker = speaker or (lambda target, words, **how: say_elsewhere(target, words, settings, spool, **how))
@@ -557,8 +604,11 @@ class Voice:
             if not self.cfg.assistant_settings().enabled:
                 return "off", SAY_OFF
             since = self.now()
-            tag = voice_tag(origin, self.is_reply(conv_id))
-            prefix = self.settings.prefix.replace("{tag}", tag).replace("{puck}", where_words(origin))
+            tag = voice_tag(origin, self.is_reply(conv_id), self.unlock())
+            # The tag always comes first: the Assistant trusts only a tag at the very start, so a
+            # custom prefix (with or without its {tag} slot) follows it and never precedes it.
+            rest = self.settings.prefix.replace("{tag}", "").replace("{puck}", where_words(origin)).strip()
+            prefix = f"{tag} {rest} " if rest else f"{tag} "
             outcome, _words = self.port.deliver(prefix + text)
             if outcome != "sent":
                 return outcome, {"not_running": SAY_NOT_RUNNING, "busy": SAY_BUSY}.get(outcome, SAY_SEND_FAILED)
