@@ -1,6 +1,9 @@
 """The one usage line a Claude Code session reads before each prompt.
 
-    [usage] 5-hour 47% used, about 75 model calls left at the last hour's pace, resets 21:40 ...
+    [usage] 5-hour 53% left, about 75 model calls left at the last hour's pace, resets 21:40 ...
+
+Every percentage is said as how much is LEFT (100 minus the provider's used figure), never how
+much is used.
 
 Where every number comes from (and nothing else -- this module never calls the account endpoint
 and never reads a credential):
@@ -496,7 +499,7 @@ def compose(hud: dict, samples: list, calls: list, session_id: Optional[str], no
 
     parts = []
     for name, pct, reset, left, out in windows:
-        bits = [f"{name} {pct:.0f}% used"]
+        bits = [f"{name} {max(0.0, 100.0 - pct):.0f}% left"]
         if left is not None:
             bits.append(f"about {_about(left)} model calls left at the last hour's pace")
         when = (_clock(reset, clock_mode, with_day=name == "weekly" and reset - now > 86400)

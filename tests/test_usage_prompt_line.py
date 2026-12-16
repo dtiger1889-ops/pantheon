@@ -71,9 +71,9 @@ def test_five_hour_binding_with_calls_left_and_run_out_before_reset():
     s = day_of_samples() + samples(81, 90)
     c = calls(30, NOW - 3660, NOW - 60)
     text = pl.compose(hud(five=90.0, five_reset_in=3 * 3600), s, c, ME, NOW)
-    assert text.startswith("[usage] binding: 5-hour 90% used, about 35 model calls left at the last hour's pace")
+    assert text.startswith("[usage] binding: 5-hour 10% left, about 35 model calls left at the last hour's pace")
     assert "runs out about" in text and "reset" in text
-    assert "weekly 16% used, about" in text          # weekly measured through the day's ratio
+    assert "weekly 84% left, about" in text         # weekly measured through the day's ratio
     assert text.index("5-hour") < text.index("weekly")
 
 
@@ -81,7 +81,7 @@ def test_weekly_binding_when_the_week_runs_out_first():
     s = day_of_samples() + samples(10, 20, week=97.0, week_moved=1.0)
     c = calls(100, NOW - 3660, NOW - 60)
     text = pl.compose(hud(five=20.0, week=98.0, five_reset_in=4 * 3600), s, c, ME, NOW)
-    assert text.startswith("[usage] binding: weekly 98% used")
+    assert text.startswith("[usage] binding: weekly 2% left")
     assert text.index("weekly") < text.index("5-hour")
 
 
@@ -97,8 +97,8 @@ def test_without_the_weekly_ratio_there_is_no_binding_claim():
     s = samples(40, 47)                           # no day of history
     c = calls(70, NOW - 3660, NOW - 60)
     text = pl.compose(hud(five=47.0, five_reset_in=1800), s, c, ME, NOW)
-    assert "5-hour 47% used, about" in text
-    assert "weekly 16% used, resets" in text and "weekly 16% used, about" not in text
+    assert "5-hour 53% left, about" in text
+    assert "weekly 84% left, resets" in text and "weekly 84% left, about" not in text
     assert "at this pace the 5-hour window lasts to its reset" in text
 
 
@@ -106,7 +106,7 @@ def test_an_unjudged_weekly_window_means_no_binding_label():
     s = samples(81, 90)                           # 5-hour runs out, weekly pace unknown
     text = pl.compose(hud(five=90.0), s, calls(30, NOW - 3660, NOW - 60), ME, NOW)
     assert "binding" not in text
-    assert text.startswith("[usage] 5-hour 90% used, about 35 model calls left")
+    assert text.startswith("[usage] 5-hour 10% left, about 35 model calls left")
     assert "runs out about" in text
 
 
@@ -114,7 +114,8 @@ def test_too_little_movement_leaves_calls_out():
     s = day_of_samples() + samples(45, 47)        # two points: inside the bar's rounding
     text = pl.compose(hud(), s, calls(70, NOW - 3660, NOW - 60), ME, NOW)
     assert "model calls" not in text and "binding" not in text
-    assert text.startswith("[usage] 5-hour 47% used, resets")
+    assert text.startswith("[usage] 5-hour 53% left, resets")
+    assert "% used" not in text
 
 
 def test_too_few_calls_leaves_calls_out():
@@ -135,7 +136,7 @@ def test_a_reset_inside_the_hour_cuts_the_tail():
 def test_stale_reading_says_its_age_and_drops_calls():
     s = day_of_samples() + samples(40, 47, now=NOW - 1200)
     text = pl.compose(hud(age=1200), s, calls(70, NOW - 4800, NOW - 1260), ME, NOW)
-    assert text.startswith("[usage] reading 20m old: 5-hour 47% used")
+    assert text.startswith("[usage] reading 20m old: 5-hour 53% left")
     assert "model calls" not in text
 
 
@@ -279,7 +280,7 @@ def _live_state(tmp_path):
 def test_off_switch_toml_and_env(tmp_path, monkeypatch):
     _live_state(tmp_path)
     monkeypatch.delenv("PANTHEON_USAGE_LINE", raising=False)
-    assert pl.line(_cfg(tmp_path)).startswith("[usage] 5-hour 47% used")
+    assert pl.line(_cfg(tmp_path)).startswith("[usage] 5-hour 53% left")
     assert pl.line(_cfg(tmp_path, prompt_line=False)) is None
     assert pl.line(_cfg(tmp_path, prompt_line="off")) is None
     monkeypatch.setenv("PANTHEON_USAGE_LINE", "0")

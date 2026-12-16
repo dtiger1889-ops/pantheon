@@ -86,7 +86,8 @@ def test_the_status_line_prints_the_account_numbers_not_the_idle_sessions_own(tm
     _capture(folder, "busy", NOW - 60, five=75, week=46)
     account = sources.claude_from_statusline(folder, now=NOW)
     line = sources.statusline_line(own, account=account, now=NOW)
-    assert line == "5h 75% · wk 46% · ctx 32% · $27.18 · Fable 5.1"
+    assert line.startswith("5h 25% left, resets ") and " · wk 54% left, resets " in line
+    assert line.endswith(" · ctx 32% · $27.18 · Fable 5.1") and "% used" not in line
 
 
 def test_the_status_line_ages_an_old_reading_and_never_prints_a_question_mark(tmp_path):
@@ -94,7 +95,7 @@ def test_the_status_line_ages_an_old_reading_and_never_prints_a_question_mark(tm
     own = _capture(folder, "busy", NOW - 20 * 60, five=56, week=43)
     account = sources.claude_from_statusline(folder, now=NOW)
     line = sources.statusline_line(own, account=account, now=NOW)
-    assert line.startswith("5h 56% 20m ago · wk 43% 20m ago")
+    assert line.startswith("5h 44% left 20m ago, resets ") and "wk 57% left 20m ago" in line
     assert "?" not in line
 
 
@@ -105,7 +106,7 @@ def test_capture_prints_the_account_reading(cfg, monkeypatch):
     idle = {"session_id": "idle", "rate_limits": {"seven_day": {"used_percentage": 29,
                                                                 "resets_at": WEEK_RESET}}}
     printed = capture.capture(json.dumps(idle), cfg)
-    assert printed.startswith("5h 75% · wk 46%")
+    assert printed.startswith("5h 25% left, resets ") and " · wk 54% left, resets " in printed
 
 
 # ---- Codex: a series of its own, so it gets a burn rate and a trend -------------------------
@@ -215,7 +216,7 @@ def test_an_old_card_reading_carries_its_age_in_the_corner():
              "seven_day_pct": 44.0, "five_hour_as_of": old}
     _w, texts, _h, subtitle, _t = _mount(lambda: hud_app.ProviderCard("claude", usage, id="w"))
     assert subtitle == "running low · last reading 14m ago"
-    assert "74%" in texts["w-5h"]
+    assert "26% left" in texts["w-5h"]
 
 
 def test_needs_you_is_one_frameless_line_when_quiet_and_grows_when_not():

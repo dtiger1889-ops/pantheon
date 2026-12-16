@@ -53,7 +53,7 @@ def _mount(usage, hide=None, size=(90, 12)):
 
 def test_card_shows_the_projection_with_its_range_and_readings():
     foot1, gauge = _mount(_usage())
-    assert "at reset 52% (48-56%) · 3 readings" in foot1
+    assert "at reset 48% left (44-52%) · 3 readings" in foot1
     # the faint stretch: more cells than the filled 40% are coloured past the fill
     assert gauge.plain.count("░") >= 1
 
@@ -127,6 +127,6 @@ def test_collector_projects_nothing_without_a_burn(tmp_path, monkeypatch):
 def test_text_block_carries_the_projection_too():
     cfg = config.Config()
     lines = hud_app.render_block(_usage(), cfg, width=120)
-    assert any("at reset 52% (48-56%) · 3 readings" in line for line in lines)
+    assert any("48% left (44-52%) · 3 readings" in line for line in lines)
     lines = hud_app.render_block(_usage(burn_pct_per_hour=None), cfg, width=120)
     assert not any("at reset" in line for line in lines)

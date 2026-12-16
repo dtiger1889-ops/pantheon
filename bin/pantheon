@@ -58,7 +58,7 @@ export PYTHONUNBUFFERED=1
 cd "$ROOT" || exit 1
 
 # Control clients must not inherit the pane tty: MSYS2 retains an attach mutex per launch.
-# Interactive attaches below deliberately bypass this helper with `command tmux`.
+# Interactive attaches below deliberately bypass this helper through `attach` (a pty via `script`).
 tmux() {
   [ -n "$TMUX_LOG" ] || { command tmux "$@" </dev/null; return; }
   local id t0 t1 ts args rc
@@ -525,13 +525,16 @@ tmux set-window-option -g aggressive-resize on
 # untested, and gave a deck with no arrow keys and then a blank terminal. It ships
 # again only because tests/test_launcher_tmux.py now attaches real clients to a throwaway server
 # and checks all of it -- landing window, the other client's window, the deck drawing, arrow keys.
+# Every interactive attach runs on a pty through bin/pty-attach (why, and its limits: that file).
+# It passes the attach's exit status back for the fallback.
+attach() { "$ROOT/bin/pty-attach" attach "$@"; }
 if [ -n "$TMUX" ]; then
   tmux switch-client -t "$SESSION" \; select-window -t "$SESSION:0"
 elif CLIENT="$SESSION-$$" && tmux new-session -d -t "$SESSION" -s "$CLIENT" 2>/dev/null; then
   tmux set-hook -t "$CLIENT" client-detached "kill-session -t $CLIENT"
   tmux select-window -t "$CLIENT:0"
-  command tmux attach -t "$CLIENT" || tmux kill-session -t "=$CLIENT" 2>/dev/null
+  attach -t "$CLIENT" || tmux kill-session -t "=$CLIENT" 2>/dev/null
 else
   # Grouping refused (an old tmux, or the name is taken): the plain shared attach still works.
-  command tmux attach -t "$SESSION" \; select-window -t "$SESSION:0"
+  attach -t "$SESSION" ';' select-window -t "$SESSION:0"
 fi

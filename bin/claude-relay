@@ -244,7 +244,20 @@ def main(argv: list) -> int:
             except InterruptedError:
                 continue
             now = time.monotonic()
-            if flt.held and now >= flt.deadline():
+            # Input first: after a stall (a blocked write of Claude's output, a busy PC) the rest
+            # of a held report may already be waiting, and flushing the hold before reading it
+            # would type the report's tail into the prompt. A hold runs out only when select
+            # finds no input waiting.
+            if stdin in ready:
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                send = flt.feed(data, now)
+                if log:
+                    log.write(b"read %r -> send %r held %r\n" % (data, send, flt.held))
+                if send:
+                    write_all(master, send)
+            elif flt.held and now >= flt.deadline():
                 held = flt.flush(now)
                 if log:
                     log.write(b"timeout-flush %r\n" % held)
@@ -259,15 +272,6 @@ def main(argv: list) -> int:
                 if not data:
                     break
                 write_all(stdout, data)
-            if stdin in ready:
-                data = os.read(stdin, 65536)
-                if not data:
-                    break
-                send = flt.feed(data, now)
-                if log:
-                    log.write(b"read %r -> send %r held %r\n" % (data, send, flt.held))
-                if send:
-                    write_all(master, send)
     except Stopped as e:
         stopped_by = e.signum
     finally:

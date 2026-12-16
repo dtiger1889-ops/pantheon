@@ -44,8 +44,8 @@ def _reset_clock(resets_at: Optional[str], clock: str = "24h") -> str:
 def wind_down_text(window: str, percent: float, resets_at: Optional[str], clock: str = "24h") -> str:
     """The one line typed into a session about to hit its limit."""
     return (
-        f"Usage is at {percent:.0f}% of the {WINDOW_WORDS.get(window, window)} window, "
-        f"which resets at {_reset_clock(resets_at, clock)}. Run /checkpoint now, then stop. "
+        f"Only {max(0.0, 100.0 - percent):.0f}% of the {WINDOW_WORDS.get(window, window)} "
+        f"window is left; it resets at {_reset_clock(resets_at, clock)}. Run /checkpoint now, then stop. "
         "Do not start new work."
     )
 

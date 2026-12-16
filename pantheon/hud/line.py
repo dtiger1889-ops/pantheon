@@ -26,8 +26,9 @@ STALE_AFTER_SECONDS = 300
 
 
 def _pct(value, mode: str = "unicode") -> str:
+    """`39% left` from a used percent of 61: usage is always said as what is left."""
     try:
-        return f"{float(value):.0f}%"
+        return f"{max(0.0, 100.0 - float(value)):.0f}% left"
     except (TypeError, ValueError):
         return glyphs.table(mode)["dash"]   # missing is a dash, never "?" or 0 (R13.1)
 

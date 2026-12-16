@@ -328,11 +328,16 @@ def range_words(est: Optional[Estimate]) -> str:
 
 
 def projection_words(proj: Optional[dict], clock_text: str = "") -> Optional[str]:
-    """`70% (64-78%) by 01:10 · 3 readings` for the BUDGET card; None when there is none."""
+    """`30% left (22-36%) by 01:10 · 3 readings` for the BUDGET card; None when there is none.
+    `proj` holds used percents (70, 64-78); the words say what is LEFT, so the range flips."""
     if not proj:
         return None
     by = f" by {clock_text}" if clock_text else ""
     n = proj.get("readings") or 0
-    return (f"{pct_words(proj['pct'])} ({_bare(proj['low'])}-{pct_words(proj['high'])}){by}"
-            f" · {n} reading{'s' if n != 1 else ''}")
+
+    def left(v: float) -> float:
+        return max(0.0, min(100.0, 100.0 - float(v)))
+
+    return (f"{pct_words(left(proj['pct']))} left ({_bare(left(proj['high']))}-"
+            f"{pct_words(left(proj['low']))}){by} · {n} reading{'s' if n != 1 else ''}")
 

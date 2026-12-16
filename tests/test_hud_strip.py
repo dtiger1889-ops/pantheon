@@ -176,9 +176,9 @@ def test_strip_builds_one_card_per_provider_with_percents(make_cfg):
     codex_title = next(t for t in titles if "CODEX" in t)
     claude_lines = "\n".join(gauges[claude_title])
     codex_lines = "\n".join(gauges[codex_title])
-    assert "5h" in claude_lines and "42%" in claude_lines
-    assert "week" in claude_lines and "61%" in claude_lines
-    assert "5h" in codex_lines and "81%" in codex_lines
+    assert "5h" in claude_lines and "58% left" in claude_lines
+    assert "week" in claude_lines and "39% left" in claude_lines
+    assert "5h" in codex_lines and "19% left" in codex_lines
 
     assert picture["claude"]["five_hour_pct"] == 42.0  # HudStrip.picture is the last read file
 

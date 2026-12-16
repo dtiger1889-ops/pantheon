@@ -154,14 +154,15 @@ def _status_tally(rows) -> dict[str, int]:
 
 
 def _pct_segment(name: str, pct: Optional[float], dim: str) -> Text:
-    """`claude 42%`, coloured by `theme.gauge_colour` -- or `claude —` in the dim colour when the
-    percentage is not known yet (no `state/hud.json`, or build D's `HudStrip.picture` has not
-    landed in this worktree)."""
+    """`claude 58% left` from a used `pct` of 42 (usage is always said as what is left),
+    coloured by `theme.gauge_colour` of the used figure -- or `claude —` in the
+    dim colour when the percentage is not known yet (no `state/hud.json`, or build D's
+    `HudStrip.picture` has not landed in this worktree)."""
     seg = Text()
     if pct is None:
         seg.append(f"{name} —", style=dim)
     else:
-        seg.append(f"{name} {pct:.0f}%", style=theme_mod.gauge_colour(pct))
+        seg.append(f"{name} {max(0.0, 100.0 - pct):.0f}% left", style=theme_mod.gauge_colour(pct))
     return seg
 
 
@@ -829,7 +830,7 @@ class DeckApp(KeepAlive, App):
             self._apply_width(self.size.width)
 
     def _repaint_stage_usage(self) -> None:
-        """Two lines while staged: `claude  5h 42% · week 18%`, the same for codex, from the
+        """Two lines while staged: `claude  5h 58% left · week 82% left`, the same for codex, from the
         picture the header already reads (`HudStrip.picture`)."""
         dim = theme_mod.TOKENS["dim"]
         picture = getattr(self.strip, "picture", None) or {}
@@ -845,7 +846,8 @@ class DeckApp(KeepAlive, App):
                 text.append(f"{label} ", style=dim)
                 pct = usage.get(key)
                 if isinstance(pct, (int, float)):
-                    text.append(f"{pct:.0f}%", style=theme_mod.gauge_colour(pct))
+                    text.append(f"{max(0.0, 100.0 - pct):.0f}% left",
+                                style=theme_mod.gauge_colour(pct))
                 else:
                     text.append("—", style=dim)
         self.stage_usage.update(text)

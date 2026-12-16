@@ -92,6 +92,34 @@ def _fmt_pct(value: Optional[float], mode: str = "unicode") -> str:
     return glyphs.table(mode)["dash"] if value is None else f"{value:.0f}%"
 
 
+# Usage limits are SAID as what is left, never as what is used.
+# The pictures keep the provider's used percent (`five_hour_pct` / `seven_day_pct`), and the
+# colour bands keep keying off it; only the number and the bar fill a person sees flip.
+
+def _left(used: Optional[float]) -> Optional[float]:
+    """100 minus a used percent, held to 0-100; None stays None."""
+    return None if used is None else max(0.0, min(100.0, 100.0 - float(used)))
+
+
+def _fmt_left(used: Optional[float], mode: str = "unicode") -> str:
+    """`39% left` from a used percent of 61; the dash for a missing reading."""
+    return glyphs.table(mode)["dash"] if used is None else f"{_left(used):.0f}% left"
+
+
+def _left_bar(used: float, width: int, mode: str = "unicode", blocks: bool = False) -> str:
+    """`glyphs.bar`'s look, filled to what is LEFT: a fuel gauge that drains. The band ticks sit
+    where 30% and 10% are left (the 70/90 used bands)."""
+    g = glyphs.table(mode)
+    filled = int(round(_left(used) / 100 * width))
+    fill = g["bar_block"] if blocks else g["bar_full"]
+    cells = [fill if i < filled else g["bar_empty"] for i in range(width)]
+    for band in glyphs.BANDS:
+        i = min(width - 1, int((100 - band) / 100 * width))
+        if cells[i] == g["bar_empty"]:
+            cells[i] = g["tick"]
+    return "".join(cells)
+
+
 def _fmt_money(value: Optional[float]) -> str:
     return "$?" if value is None else f"${value:,.2f}"
 
@@ -105,7 +133,7 @@ def _fmt_clock(iso: Optional[str], clock: str = "24h") -> str:
 def _bar_or_blank(pct: Optional[float], cells: int, glyph_mode: str, blocks: bool = False) -> str:
     """The bar, or the same width of blank when the number is unknown: eight question marks read
     as an error, and the `?` after the bar already says it."""
-    return glyphs.bar(pct, cells, glyph_mode, blocks) if pct is not None else " " * cells
+    return _left_bar(pct, cells, glyph_mode, blocks) if pct is not None else " " * cells
 
 
 def _source_tail(usage: dict, clock: str = "24h") -> Optional[str]:
@@ -176,7 +204,7 @@ def _paint(text: str, tier: str) -> str:
 def _digits_value(pct: Optional[float]) -> str:
     """The big numeral, or nothing: the caption under it says `no reading yet` once instead of
     a large `?`."""
-    return f"{pct:.0f}" if pct is not None else ""
+    return f"{_left(pct):.0f}" if pct is not None else ""
 
 
 def _band(five: Optional[float], week: Optional[float]) -> tuple[str, str]:
@@ -212,17 +240,19 @@ def _gauge(pct: Optional[float], cells: int, glyph_mode: str, blocks: bool = Fal
     the window lands at the reset if the burn keeps up."""
     g = glyphs.table(glyph_mode)
     colour = theme.gauge_colour(pct)
-    filled = 0 if pct is None else round(max(0.0, min(100.0, float(pct))) / 100 * cells)
-    ahead = filled
+    # Filled to what is LEFT (100 - pct); `projected` (a used percent at the reset) turns the
+    # tail of that fill faint: the part the burn spends before the reset.
+    filled = 0 if pct is None else round(_left(pct) / 100 * cells)
+    keep = filled
     if pct is not None and projected is not None:
-        ahead = max(filled, round(max(0.0, min(100.0, float(projected))) / 100 * cells))
-    ticks = {min(cells - 1, int(band / 100 * cells)) for band in theme.BUDGET_BANDS}
+        keep = min(filled, round(_left(projected) / 100 * cells))
+    ticks = {min(cells - 1, int((100 - band) / 100 * cells)) for band in theme.BUDGET_BANDS}
     fill = g["bar_block"] if blocks else g["bar_full"]   # `[appearance] gauge = "blocks"`
     out = Text()
     for i in range(cells):
-        if pct is not None and i < filled:
+        if pct is not None and i < keep:
             out.append(fill, style=colour)
-        elif i < ahead:
+        elif i < filled:
             out.append(g["bar_empty"], style=projected_style or theme.TOKENS["dim"])
         elif i in ticks:
             out.append(g["tick"], style=theme.TOKENS["dim"])
@@ -238,7 +268,7 @@ def _gauge_line(label: str, pct: Optional[float], cells: int, glyph_mode: str,
     column blank -- the card's caption already says `no reading yet` once."""
     line = Text(f"{label:<5}", style=theme.TOKENS["dim"])
     line.append_text(_gauge(pct, cells, glyph_mode, blocks, projected, projected_style))
-    line.append(f" {_fmt_pct(pct):>4}" if pct is not None else "", style="bold")
+    line.append(f" {_fmt_left(pct):>9}" if pct is not None else "", style="bold")
     return line
 
 
@@ -377,7 +407,7 @@ class ProviderCard(Vertical):
         with Horizontal(classes="hud-card-top"):
             with Vertical(classes="hud-card-left"):
                 yield Digits("", id=f"{self.id}-digits", classes="hud-card-big")
-                yield Static("of the 5-hour", id=f"{self.id}-caption", classes="hud-card-caption")
+                yield Static("5-hour left", id=f"{self.id}-caption", classes="hud-card-caption")
             with Vertical(classes="hud-card-right"):
                 yield Static(id=f"{self.id}-5h", classes="hud-gaugeline")
                 yield Static(id=f"{self.id}-wk", classes="hud-gaugeline")
@@ -431,14 +461,15 @@ class ProviderCard(Vertical):
 
     def paint(self) -> None:
         width = self.size.width or 40
-        cells = max(10, width - 32)
+        # The number reads `39% left`, so the bar gives way first on a narrow card.
+        cells = max(4, width - 40)
         usage = self.usage
         five, week = usage.get("five_hour_pct"), usage.get("seven_day_pct")
 
         hide = self._hide
         self.query_one(f"#{self.id}-digits", Digits).update(_digits_value(five))
         self.query_one(f"#{self.id}-caption", Static).update(
-            "of the 5-hour" if five is not None else "no reading yet"
+            "5-hour left" if five is not None else "no reading yet"
         )
         proj = self._projection()
         self.query_one(f"#{self.id}-5h", Static).update(
@@ -787,7 +818,7 @@ def render_block(usage: dict, cfg, width: int = DEFAULT_WIDTH,
     # Pad to a fixed column FIRST, then colour: markup has no width, so the other way round
     # would knock the columns out of line. An unknown number is a blank column, never `?`.
     def pct_text(pct):
-        return _paint(f"{_fmt_pct(pct):>4}", theme.tier_for_percent(pct)) if pct is not None else "    "
+        return _paint(f"{_fmt_left(pct):>9}", theme.tier_for_percent(pct)) if pct is not None else " " * 9
 
     if five is None and week is None:
         line1 = f"{name:<{NAME_COLUMN}} no reading yet"
@@ -877,8 +908,8 @@ def render_block_narrow(usage: dict, cfg, width: int) -> str:
     name = PROVIDER_NAMES.get(usage.get("provider", ""), (usage.get("provider") or "?").title())
 
     five, week = usage.get("five_hour_pct"), usage.get("seven_day_pct")
-    five_text = _paint(_fmt_pct(five, glyph_mode), theme.tier_for_percent(five))
-    week_text = _paint(_fmt_pct(week, glyph_mode), theme.tier_for_percent(week))
+    five_text = _paint(_fmt_left(five, glyph_mode), theme.tier_for_percent(five))
+    week_text = _paint(_fmt_left(week, glyph_mode), theme.tier_for_percent(week))
 
     burn = usage.get("burn_pct_per_hour")
     burn_cost = usage.get("burn_cost_per_hour")
@@ -891,7 +922,7 @@ def render_block_narrow(usage: dict, cfg, width: int) -> str:
 
     # Unknown numbers are left out; with neither window known the line says so once.
     if five is not None:
-        parts = [f"{name} 5h {glyphs.bar(five, PHONE_BAR_CELLS, glyph_mode, blocks)} {five_text}"]
+        parts = [f"{name} 5h {_left_bar(five, PHONE_BAR_CELLS, glyph_mode, blocks)} {five_text}"]
         if week is not None:
             parts.append(f"wk {week_text}")
     elif week is not None:

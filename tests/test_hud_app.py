@@ -92,8 +92,8 @@ def test_two_lines_per_provider_at_eighty_columns(make_cfg):
     # Codex has no burn rate, its Claude has one.
     assert "burn" in shown[claude[0] + 1] and "burn" not in shown[codex[0] + 1]
     assert "?" not in "\n".join(shown)
-    assert "42%" in shown[claude[0]] and "61%" in shown[claude[0]]
-    assert "81%" in shown[codex[0]] and "29%" in shown[codex[0]]
+    assert "58% left" in shown[claude[0]] and "39% left" in shown[claude[0]]
+    assert "19% left" in shown[codex[0]] and "71% left" in shown[codex[0]]
     assert "today $77.15" in shown[claude[0] + 1]
     assert "today $13.65" in shown[codex[0] + 1]
     assert "Claude" in body and "Codex" in body
@@ -128,7 +128,7 @@ def test_one_reading_is_not_drawn_as_a_trend(make_cfg):
     line = next(
         l for l in hud_app.render_lines(picture, cfg, 90) if visible(l).startswith("Claude")
     )
-    assert visible(line).rstrip().endswith("61%")
+    assert visible(line).rstrip().endswith("39% left")
 
 
 # ---- phone width --------------------------------------------
@@ -264,12 +264,12 @@ def test_a_provider_with_no_numbers_says_so_once_in_words(make_cfg):
 
 def test_attention_line_appears_only_when_something_is_high(make_cfg):
     quiet, _ = _run_app(make_cfg())
-    assert not any("of this 5-hour budget is used" in visible(line) for line in quiet)
+    assert not any("of this 5-hour budget left" in visible(line) for line in quiet)
 
     loud_picture = _picture()
     loud_picture["claude"]["five_hour_pct"] = 94.0
     loud, _ = _run_app(make_cfg("unicode", loud_picture))
-    assert any("94% of this 5-hour budget is used" in visible(line) for line in loud)
+    assert any("6% of this 5-hour budget left" in visible(line) for line in loud)
 
 
 def test_stale_file_says_so(make_cfg):
@@ -319,8 +319,8 @@ def test_wide_window_shows_two_provider_cards_side_by_side(make_cfg):
     assert any("CODEX" in (t or "") for t in titles)
     claude_title = next(t for t in titles if "CLAUDE" in t)
     codex_title = next(t for t in titles if "CODEX" in t)
-    assert "42%" in "\n".join(gauges[claude_title])
-    assert "81%" in "\n".join(gauges[codex_title])
+    assert "58% left" in "\n".join(gauges[claude_title])
+    assert "19% left" in "\n".join(gauges[codex_title])
     assert readat.startswith("read at")
 
 
@@ -706,4 +706,4 @@ def test_a_missing_percent_is_a_dash_not_a_question_mark_or_zero():
 def test_status_line_missing_percent_is_a_dash():
     from pantheon.hud import line
     assert line._pct(None) == "—" and line._pct(None, "ascii") == "-"
-    assert line._pct("n/a") == "—" and line._pct(0) == "0%"
+    assert line._pct("n/a") == "—" and line._pct(0) == "100% left"

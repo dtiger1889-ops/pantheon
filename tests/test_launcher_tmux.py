@@ -336,3 +336,64 @@ def test_restart_all_removes_everything_then_starts_fresh(started):
     ]
     for index in (0, 1, 2):
         assert after[index][1] != before[index], f"window {index} was not started fresh"
+
+
+PTY_ATTACH = ROOT / "bin" / "pty-attach"
+
+
+def _pty_attach_in_outer_pane(launcher, *tmux_args: str, shell: str = "") -> None:
+    """Run `bin/pty-attach <tmux_args>` as a client of the throwaway server, in its own pane on
+    the outer server (the pane gives it a terminal, as attach_client does for bin/pantheon).
+    `shell` sets $SHELL for it."""
+    quoted = " ".join("'" + a.replace("'", "'\\''") + "'" for a in tmux_args)
+    shell_export = f'export SHELL="{shell}"; ' if shell else ""
+    command = (f'unset TMUX; export TMUX_TMPDIR="{launcher.tmpdir}"; {shell_export}'
+               f'exec "{PTY_ATTACH}" {quoted}')
+    subprocess.run([TMUX, "-S", launcher.outer_socket, "new-session", "-d", "-x", "120", "-y",
+                    "30", "-s", "pa", command], env=launcher.env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+
+
+def _new_session(launcher, name: str) -> None:
+    """A plain throwaway session, started the way bin/pantheon starts its server (plain `tmux`
+    with TMUX_TMPDIR): `-S` with the socket path fails on a fresh test, since tmux makes the
+    socket's folder only when it picks the path itself."""
+    with open(launcher.logs / "new-session.log", "w", encoding="utf-8") as fh:
+        subprocess.run([TMUX, "new-session", "-d", "-s", name, "sleep 600"], env=launcher.env,
+                       stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, timeout=30)
+    wait_until(lambda: name in launcher.tmux("list-sessions", "-F", "#{session_name}").stdout,
+               f"the throwaway session {name!r} never started")
+
+
+def test_pty_attach_keeps_a_session_name_with_a_space_whole(launcher):
+    """`$*` rebuilt the arguments as shell source, so `-t 'a b'`
+    reached tmux as `-t a b` and the attach failed."""
+    _new_session(launcher, "spaced name")
+    _pty_attach_in_outer_pane(launcher, "attach", "-t", "spaced name")
+    wait_until(lambda: [c for c in launcher.clients() if c[1] == "spaced name"],
+               "pty-attach never attached to the session named with a space")
+    tty = launcher.clients()[0][0]
+    assert tty.startswith("/dev/pty"), f"the client is not on a pty: {tty}"
+
+
+def test_pty_attach_does_not_depend_on_the_callers_shell(launcher):
+    """`script` runs its command with $SHELL, and the quoting
+    and watcher are bash; a caller with another $SHELL must still attach."""
+    _new_session(launcher, "any shell")
+    _pty_attach_in_outer_pane(launcher, "attach", "-t", "any shell", shell="/usr/bin/false")
+    wait_until(lambda: [c for c in launcher.clients() if c[1] == "any shell"],
+               "pty-attach did not attach when $SHELL was not bash")
+
+
+def test_pty_attach_hangs_up_its_client_when_script_dies(launcher):
+    """A closed window kills `script` but left the client attached to the dead pty (measured
+    2026-10-29 over ssh); the watcher must send that client away."""
+    _new_session(launcher, "ghost")
+    _pty_attach_in_outer_pane(launcher, "attach", "-t", "ghost")
+    wait_until(lambda: launcher.clients(), "pty-attach never attached")
+    script_pid = subprocess.run([TMUX, "-S", launcher.outer_socket, "display-message", "-p",
+                                 "-t", "pa", "#{pane_pid}"], env=launcher.env, text=True,
+                                capture_output=True, timeout=30).stdout.strip()
+    subprocess.run(["kill", "-9", script_pid], timeout=30)
+    wait_until(lambda: not launcher.clients(), "the client outlived its script (ghost)")
+    assert launcher.tmux("has-session", "-t", "ghost").returncode == 0, "the server went down"

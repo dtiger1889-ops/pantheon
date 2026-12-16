@@ -103,7 +103,7 @@ def warn_for(planned: datetime, cfg, provider: str = "claude", now: Optional[dat
         if not math.isfinite(pct) or pct < float(threshold) or resets <= planned:
             continue
         sentences.append(
-            f"{at} lands inside the {label} window, already {pct:.0f}% used "
+            f"{at} lands inside the {label} window, only {max(0.0, 100.0 - pct):.0f}% left "
             f"(resets {_clock(resets, planned)}); it may wind down fast."
         )
     return " ".join(sentences) or None

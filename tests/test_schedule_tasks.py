@@ -168,21 +168,21 @@ def _wire(monkeypatch, cfg, warning):
 
 def test_a_warning_without_force_exits_non_zero_and_schedules_nothing(tmp_path, monkeypatch, capsys):
     cfg = _cfg(tmp_path)
-    created = _wire(monkeypatch, cfg, "06:00 lands inside the five-hour window, already 92% used (resets 06:10); it may wind down fast.")
+    created = _wire(monkeypatch, cfg, "06:00 lands inside the five-hour window, only 8% left (resets 06:10); it may wind down fast.")
     rc = cli_mod.main(["hiking_log_v2", "--at", "06:00", "--model", "sonnet"])
     out = capsys.readouterr().out
     assert rc != 0 and created == []
-    assert "92%" in out and "--force" in out
+    assert "8% left" in out and "--force" in out
 
 
 def test_a_warning_with_force_schedules(tmp_path, monkeypatch, capsys):
     cfg = _cfg(tmp_path)
-    created = _wire(monkeypatch, cfg, "06:00 lands inside the five-hour window, already 92% used (resets 06:10); it may wind down fast.")
+    created = _wire(monkeypatch, cfg, "06:00 lands inside the five-hour window, only 8% left (resets 06:10); it may wind down fast.")
     rc = cli_mod.main(["hiking_log_v2", "--at", "06:00", "--model", "sonnet", "--effort", "high", "--force"])
     assert rc == 0 and len(created) == 1
     project_dir, _at, who, options, _message, warning = created[0]
     assert project_dir.endswith("hiking_log_v2") and who == "claude"
-    assert options == {"model": "sonnet", "effort": "high"} and "92%" in warning
+    assert options == {"model": "sonnet", "effort": "high"} and "8% left" in warning
 
 
 def test_no_warning_schedules_without_force(tmp_path, monkeypatch):

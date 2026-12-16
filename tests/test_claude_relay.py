@@ -264,6 +264,70 @@ def test_bad_log_path_does_not_break_the_relay(tmp_path):
     os.close(fd)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="needs a pty")
+def test_a_report_tail_waiting_after_a_stall_is_not_typed(tmp_path):
+    # 2026-12-16: while Claude streamed, the relay blocked writing its output; when it woke, it
+    # flushed a held report head before reading the tail already waiting, so `;47M` was typed.
+    import pty as _pty
+    import threading
+    log = tmp_path / "relay.log"
+    env = dict(os.environ, CLAUDE_RELAY_LOG=str(log))
+    r, w = os.pipe()  # the relay's stdout; left unread so its writes block
+    # The flood is fully drained before teardown: under MSYS2 a writer still blocked on the
+    # relay's pty when it closes is left stuck, so only an idle `sleep` is there to end.
+    go = tmp_path / "go"
+    flood = (f"while [ ! -e {go} ]; do sleep 0.02; done; "
+             "head -c 2000000 /dev/zero; exec sleep 30")
+    pid, fd = _pty.fork()
+    if pid == 0:
+        os.dup2(w, 1)
+        os.execve(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", flood], env)
+    os.close(w)
+    import select as _select
+
+    def wait_for(check, what):
+        end = time.monotonic() + 10
+        while not check():
+            if time.monotonic() > end:
+                pytest.fail(f"timed out waiting for {what}")
+            time.sleep(0.01)
+
+    try:
+        import termios
+        wait_for(lambda: not termios.tcgetattr(fd)[3] & termios.ICANON, "the relay's raw mode")
+        os.write(fd, MOTION[:8])          # head: read and held
+        held_at = time.monotonic()
+        wait_for(lambda: b"held b'\\x1b[<35;10'" in log.read_bytes(), "the head to be held")
+        go.touch()                        # start the flood; the unread pipe fills and blocks
+        wait_for(lambda: _select.select([r], [], [], 0)[0], "the flood")
+        time.sleep(0.1)
+        if time.monotonic() - held_at > 0.8:
+            pytest.skip("too slow to stage the stall inside the 1 s hold")
+        os.write(fd, MOTION[8:])          # tail arrives during the stall, inside the hold
+        time.sleep(1.8)                   # the stall outlasts the hold
+        got = [0]
+
+        def drain():
+            for chunk in iter(lambda: os.read(r, 1 << 20), b""):
+                got[0] += len(chunk)
+
+        threading.Thread(target=drain, daemon=True).start()
+        end = time.monotonic() + 15
+        while got[0] < 2000000 and time.monotonic() < end:
+            time.sleep(0.1)
+        time.sleep(0.3)
+    finally:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(fd)
+    text = log.read_bytes()
+    assert b"timeout-flush" not in text
+    assert b"-> send b'' held b''" in text
+
+
 def test_without_a_tty_the_relay_just_runs_the_command():
     cp = subprocess.run([sys.executable, str(_PATH), "/usr/bin/bash", "-c", "echo ok; exit 4"],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)

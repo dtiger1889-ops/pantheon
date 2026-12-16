@@ -26,11 +26,16 @@ def test_control_helper_disconnects_stdin_and_preserves_arguments(tmp_path):
 
 
 def test_interactive_attach_bypasses_control_helper():
-    attaches = [line.strip() for line in LAUNCHER.read_text().splitlines()
-                if "tmux attach -t" in line and not line.lstrip().startswith("#")]
+    # Interactive attaches go through the `attach` helper (bin/pty-attach on a `script` pty),
+    # never the stdin-detaching `tmux` control helper.
+    lines = [line.strip() for line in LAUNCHER.read_text().splitlines()
+             if not line.lstrip().startswith("#")]
+    assert 'attach() { "$ROOT/bin/pty-attach" attach "$@"; }' in lines
+    attaches = [line for line in lines if line.startswith("attach -t")]
     assert len(attaches) == 2
-    assert all(line.startswith("command tmux attach") and "</dev/null" not in line
-               for line in attaches)
+    assert all("</dev/null" not in line for line in attaches)
+    helper = (LAUNCHER.parent / "pty-attach").read_text()
+    assert "exec tmux" in helper and 'tmux $ARGS" /dev/null' in helper
 
 
 def _pane_hold() -> str:

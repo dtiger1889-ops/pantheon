@@ -312,10 +312,10 @@ def attention_lines(claude=None, codex=None, context_pct: Optional[float] = None
         who = _name(usage, "provider")
         weekly = _pct(usage, "seven_day_pct")
         if weekly is not None and weekly > WEEKLY_ATTENTION_PCT:
-            lines.append(f"{who}: {weekly:.0f}% of this week's budget is used")
+            lines.append(f"{who}: {max(0.0, 100.0 - weekly):.0f}% of this week's budget left")
         five = _pct(usage, "five_hour_pct")
         if five is not None and five > FIVE_HOUR_ATTENTION_PCT:
-            lines.append(f"{who}: {five:.0f}% of this 5-hour budget is used")
+            lines.append(f"{who}: {max(0.0, 100.0 - five):.0f}% of this 5-hour budget left")
     if context_pct is not None:
         try:
             ctx = float(context_pct)

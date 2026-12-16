@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from ..models import ProviderUsage, utcnow_iso
+from ..models import ProviderUsage, format_clock, parse_ts, utcnow_iso
 from . import calc
 
 log = logging.getLogger("pantheon.hud.sources")
@@ -351,7 +351,8 @@ def statusline_mtimes(directory) -> dict[str, float]:
 def statusline_line(data: dict, account: Optional[ProviderUsage] = None,
                     now: Optional[float] = None) -> str:
     """The one short line `bin/statusline_capture` prints back so Claude Code's own status bar
-    keeps working, e.g. `5h 61% · wk 44% · ctx 32% · $27.18 · Fable 5.2`.
+    keeps working, e.g. `5h 39% left, resets 18:30 · wk 56% left, resets Wed 22:00 · ctx 32% ·
+    $27.18 · Fable 5.2` (usage said as what is left; context stays how full the window is).
 
     The 5-hour and weekly numbers are account-wide, so they come from `account` (what
     `claude_from_statusline` reads over every capture) when given: an idle session's own payload
@@ -366,12 +367,21 @@ def statusline_line(data: dict, account: Optional[ProviderUsage] = None,
         if account is not None:
             value = getattr(account, f"{name}_pct", None)
             as_of = getattr(account, f"{name}_as_of", None)
+            when = parse_ts(getattr(account, f"{name}_resets_at", None))
+            reset = when.timestamp() if when is not None else None
         else:
             value, as_of = _num(_dig(data, "rate_limits", name, "used_percentage")), None
+            reset = _num(_dig(data, "rate_limits", name, "resets_at"))
         if value is None:
             return None
         age = calc.stale_age_words(as_of, clock)
-        return f"{label} {value:.0f}%" + (f" {age}" if age else "")
+        # Said as what is LEFT, with the reset time.
+        text = f"{label} {max(0.0, 100.0 - value):.0f}% left" + (f" {age}" if age else "")
+        if reset is not None and reset > clock:
+            local = datetime.fromtimestamp(reset, tz=timezone.utc)
+            day = f"{local.astimezone().strftime('%a')} " if reset - clock > 86400 else ""
+            text += f", resets {day}{format_clock(local)}"
+        return text
 
     context = _num(_dig(data, "context_window", "used_percentage"))
     cost = _num(_dig(data, "cost", "total_cost_usd"))

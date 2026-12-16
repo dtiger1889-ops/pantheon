@@ -108,8 +108,8 @@ def test_statusline_for_reads_one_sessions_file_by_id(tmp_path):
 
 def test_statusline_line_is_short_and_marks_what_is_missing():
     assert sources.statusline_line(_load("statusline.json")) == (
-        "5h 42% · wk 61% · ctx 37% · $1.20 · Opus 5"
-    )
+        "5h 58% left · wk 39% left · ctx 37% · $1.20 · Opus 5"
+    )   # the fixture's resets have passed by now, so no reset time is printed
     # Changed 2026-09-26: a number nobody reported is left out, not printed as `?`.
     assert sources.statusline_line({}) == "no usage reading yet"
 
@@ -120,7 +120,7 @@ def test_capture_saves_the_payload_and_prints_the_line(cfg, monkeypatch):
     printed = capture.capture(json.dumps(payload), cfg)
     saved = Path(cfg.statusline_dir) / f"{payload['session_id']}.json"
     assert saved.exists() and json.loads(saved.read_text(encoding="utf-8")) == payload
-    assert printed.startswith("5h 42%")
+    assert printed.startswith("5h 58% left, resets ")   # the clock is before the resets
 
 
 def test_capture_refuses_to_write_outside_its_folder(cfg):
@@ -390,7 +390,7 @@ def test_hud_line_is_short_and_readable():
     now = datetime(2026, 9, 1, 23, 51, tzinfo=timezone.utc)
     text = line.render(picture, "unicode", now=now)
     assert len(text) <= line.MAX_CHARS
-    assert text.startswith("C 5h 42%") and "wk 61%" in text and "X today $13.65" in text
+    assert text.startswith("C 5h 58% left") and "wk 39% left" in text and "X today $13.65" in text
 
 
 def test_hud_line_ascii_mode_has_no_unicode():
@@ -419,4 +419,4 @@ def test_hud_line_ages_an_old_claude_reading():
     picture = _load("hud.json")
     picture["claude"]["five_hour_as_of"] = "2026-09-01T23:37:00Z"
     now = datetime(2026, 9, 1, 23, 51, tzinfo=timezone.utc)
-    assert line.render(picture, "ascii", now=now).startswith("C 5h 42% 14m ago . wk 61%")
+    assert line.render(picture, "ascii", now=now).startswith("C 5h 58% left 14m ago . wk 39% left")

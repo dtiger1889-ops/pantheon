@@ -149,7 +149,7 @@ def test_live_wind_down_types_the_sentence_and_starts_the_grace_clock(tmp_path, 
     runner_mod.GovernorRunner(cfg=cfg, sleep=lambda s: None, now_fn=lambda: NOW).tick()
 
     typed = typed_text(fake)
-    assert len(typed) == 1 and "86%" in typed[0] and "/checkpoint" in typed[0]
+    assert len(typed) == 1 and "14% of the five-hour window is left" in typed[0] and "/checkpoint" in typed[0]
     events, _ = events_mod.read_events(cfg.events_file)
     wind = [e for e in events if e.event == "wind_down"]
     assert len(wind) == 1 and wind[0].session_id == "s1"
@@ -356,9 +356,9 @@ def test_resume_ladder_climbs_a_rung_on_a_failed_attempt_and_marks_resume_failed
 
 def test_wind_down_text_names_the_window_percent_and_reset_clock():
     text = runner_mod.wind_down_text("five_hour", 86.0, _iso(NOW + timedelta(hours=2)))
-    assert "86%" in text and "five-hour" in text and "/checkpoint" in text and "Do not start new work" in text
+    assert "14% of the five-hour window is left" in text and "five-hour" in text and "/checkpoint" in text and "Do not start new work" in text
     weekly = runner_mod.wind_down_text("seven_day", 91.0, None)
-    assert "weekly" in weekly and "91%" in weekly
+    assert "weekly" in weekly and "9%" in weekly
 
 
 def test_wind_down_text_honours_the_twelve_hour_clock_setting():

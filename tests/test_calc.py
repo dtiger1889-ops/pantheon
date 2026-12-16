@@ -137,8 +137,8 @@ def test_attention_lines_name_the_provider_and_the_number():
     codex = {"provider": "codex", "five_hour_pct": 12.0, "seven_day_pct": 5.0}
     lines = calc.attention_lines(claude, codex, 91.0)
     assert len(lines) == 3
-    assert lines[0] == "Claude: 88% of this week's budget is used"
-    assert lines[1] == "Claude: 93% of this 5-hour budget is used"
+    assert lines[0] == "Claude: 12% of this week's budget left"
+    assert lines[1] == "Claude: 7% of this 5-hour budget left"
     assert "memory" in lines[2] and "91%" in lines[2]
     # Plain words only -- no bare field names on the user's screen.
     assert not any("ctx" in line or "pct" in line for line in lines)
