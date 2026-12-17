@@ -18,6 +18,9 @@ Every `probe_seconds` it asks tmux `list-sessions`:
     freeze: storm guard, alert, end the server (`taskkill //F //T`), restart and resume
     (`fullrestart.run_after_freeze`), alert the result.
   - could not start the process (fork failed): a low-memory signal, not a miss.
+  - a stop marker (`stop_requested`, written by `pantheon/stop.py`) younger than 10 minutes: the
+    watcher leaves without restarting or alerting -- checked at the top of every pass and again
+    before each restart or alert it would otherwise make.
   - no server running: if this watcher had seen the server answer, it saves the exit capture
     (`capture.capture_exit`, `state/health/exit-<UTC>/`) and alerts, unless a full restart was
     under way or the deck is a throwaway one; then it leaves. The next `bin/pantheon` that starts
@@ -58,8 +61,13 @@ ALERTS_FILE = "alerts.jsonl"
 LOG_FILE = "watch.log"
 HOURLY_FILE = "handles-hourly.jsonl"
 HOURLY_TAIL_BYTES = 65536
+# `pantheon/stop.py` writes this ({"op", "at": epoch}) before it ends anything: a watcher that
+# finds it fresh leaves without restarting or alerting; a new watcher deletes a stale one.
+STOP_FILE = "stop_requested"
+STOP_FRESH_SECONDS = 600
 
 ANSWERED, TIMEOUT, SPAWN_FAILED, NO_SERVER, ERROR = "answered", "timeout", "spawn-failed", "no-server", "error"
+STOPPING = "stopping"
 
 TASKKILL = "C:/Windows/System32/taskkill.exe"
 KILL_TIMEOUT_SECONDS = 30
@@ -98,6 +106,28 @@ def last_snapshot_path(cfg) -> Path:
 
 def pid_path(cfg) -> Path:
     return health_dir(cfg) / PID_FILE
+
+
+def stop_path(cfg) -> Path:
+    return health_dir(cfg) / STOP_FILE
+
+
+def stop_requested(cfg, now: float) -> bool:
+    """A stop marker younger than 10 minutes (`now` is epoch seconds)."""
+    try:
+        at = float(json.loads(stop_path(cfg).read_text(encoding="utf-8")).get("at"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return now - at < STOP_FRESH_SECONDS
+
+
+def clear_stale_stop(cfg, now: float) -> None:
+    path = stop_path(cfg)
+    if path.exists() and not stop_requested(cfg, now):
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def hourly_path(cfg) -> Path:
@@ -341,7 +371,19 @@ class Watcher:
         # The server answered with an error of its own: it is not frozen.
         return ANSWERED
 
+    def stopping(self) -> bool:
+        """A stop was asked for (`pantheon/stop.py`): leave without restarting or alerting."""
+        if not stop_requested(self.cfg, self.clock()):
+            return False
+        if not self.leaving:
+            log.info("a stop was asked for; leaving")
+        release(self.cfg)
+        self.leaving = True
+        return True
+
     def cycle(self) -> str:
+        if self.stopping():
+            return STOPPING
         outcome = self.probe()
         if outcome == ANSWERED:
             if self.misses or self.left_frozen:
@@ -401,6 +443,8 @@ class Watcher:
     def on_server_gone(self) -> None:
         """The server this watcher saw answer is gone: save what it left behind, then tell the user
         why it may have ended."""
+        if self.stopping():
+            return
         planned = self.restart_under_way()
         folder, manifest = capture_mod.capture_exit(
             self.cfg, self.h, sample_mod.read_server(self.cfg), self.spawn, self.clock,
@@ -839,6 +883,8 @@ class Watcher:
         self.planned_restart(handles)
 
     def planned_restart(self, handles: int) -> None:
+        if self.stopping():
+            return
         started = self.clock()
         self.alert("Pantheon: planned restart", f"Planned restart (tmux handles {handles:,})")
         env = dict(os.environ, PANTHEON_SESSION=self.cfg.tmux_session)
@@ -942,6 +988,8 @@ class Watcher:
             self.left_frozen = True
             self.save_state()
             return
+        if self.stopping():
+            return
         # 2. storm guard
         last = self.state.get("last_auto_restart")
         if isinstance(last, (int, float)) and now - last < self.h.storm_minutes * 60:
@@ -954,8 +1002,12 @@ class Watcher:
         self.state["last_auto_restart"] = now
         self.save_state()
         # 4. end the server and everything under it
+        if self.stopping():
+            return
         self.end_server(server)
-        # 5. restart and resume
+        # 5. restart and resume -- unless a stop was asked for while the server was being ended
+        if self.stopping():
+            return
         try:
             result = self.after_freeze(self.cfg)
         except Exception as exc:
@@ -1042,9 +1094,10 @@ def other_watcher(cfg, alive: Callable[[int], bool] = _default_alive) -> Optiona
     return pid if alive(pid) else None
 
 
-def claim(cfg) -> bool:
+def claim(cfg, now: Optional[float] = None) -> bool:
     if other_watcher(cfg) is not None:
         return False
+    clear_stale_stop(cfg, time.time() if now is None else now)
     try:
         path = pid_path(cfg)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -344,7 +344,7 @@ def walk_deck(launcher):
     """A started deck with an empty `$HOME`, so nothing of the user's is listed or reopened."""
     launcher.isolate_home()
     launcher.run("--no-attach")
-    wait_until(lambda: len(launcher.windows()) >= 3, "the three deck windows never appeared")
+    wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
     return launcher
 
 
@@ -352,5 +352,5 @@ def walk_deck(launcher):
 def started(launcher):
     """A started deck: `pantheon --no-attach`, waited until windows 0-2 exist."""
     launcher.run("--no-attach")
-    wait_until(lambda: len(launcher.windows()) >= 3, "the three deck windows never appeared")
+    wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
     return launcher

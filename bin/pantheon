@@ -10,6 +10,11 @@
 #                        turns, snapshot them (state/restart_snapshot.json), end the whole tmux
 #                        session, start fresh over ssh, and reopen each Claude session on its own
 #                        conversation -- the way to pick up new code AND a new Claude Code
+#   pantheon --stop     stop Pantheon cleanly: wait until every Claude session is between turns,
+#                        ask before ending silent sessions or running Codex jobs, save each Claude
+#                        conversation id (state/stop_result.json), then end every Pantheon window,
+#                        session, helper and the freeze watcher; nothing restarts (pantheon/stop.py)
+#   pantheon --stop --dry-run  say what a stop would end; end nothing
 #   pantheon --tag-good tag this exact code known-good-YYYYMMDD-HHMM and push the tag --
 #                        do it once the user has actually used the deck and it behaved
 #   pantheon --rollback put the newest known-good tag's pantheon/ and bin/ back in place and
@@ -144,9 +149,10 @@ deck (window 0), the whole window: t show/hide the task list beside them  f swap
 SESSIONS list (desk width, left of the cards): 1-9 jump to that agent's window  arrows point the cards at a session  Enter open it full width  j jump to its window  a finished conversation opens read-only
 the table of columns (f): j jump to agent's window  k kill (asks y/n)  o open project folder  c copy session id  m model  e effort  p permission mode  h hand to the other provider  l Codex log  Enter every action  r refresh
 queue (window 1): 1 Now  2 Decide  3 Quick wins  4 Plate  5 Someday  6 Notes  ] [ tabs  Enter detail  Esc back  / search  p project  w work this (claude)  x choose who  o open Sprints folder  ? keys  q quit
-hud (window 2): r refresh  ? keys  q quit
+hud (window 2): r refresh  c ccusage on/off  w queue window on/off  ? keys  q quit
 notes (pantheon --notes / F4): Ctrl+T new tab  F2 rename  Ctrl+Tab / Ctrl+Shift+Tab switch tabs  Ctrl+Space slash commands  i insert into agent (or the button)  q quit
 from any window, no prefix: F1 deck  F2 queue  F3 budget  F4 notes  F8 close this agent window (asks y/n)  back_to_deck key (F12 default, pantheon.toml [keys]) also jumps to the deck
+deck, queue, budget and agents windows: R restart (a everything, r deck only)  s = stop Pantheon (every window and session ends; waits for turns first)
 KEYS
   exit 0
 fi
@@ -224,7 +230,18 @@ if [ "$1" = "--notes" ] || [ "$1" = "--notes-ensure" ]; then
 fi
 
 # Each window runs its app under a wrapper so a crash leaves a readable message, not a vanished window.
+# pantheon/hud/switches.py builds the same line for pantheon.queue; keep the two identical.
 wrap() { echo "bash -c '\"$PY\" -m $1; echo; echo \"$1 exited - details in state/pantheon.log; press Enter to close\"; $PANE_HOLD'"; }
+
+# The QUEUE window is off by default (since 2026-12-17: it re-read the Sprints notes every 5 s).
+# It comes back when PANTHEON_QUEUE=on, or when the budget window's `w` switch is on:
+# that switch lives in <state>/hud_switches.json and is read by the same strict reader the budget
+# window uses (pantheon/hud/switches.py: only a top-level JSON `"queue": true` counts; malformed,
+# nested or duplicate keys are off). Nothing else starts it.
+queue_wanted() {
+  [ "${PANTHEON_QUEUE:-off}" = on ] && return 0
+  "$PY" -m pantheon.hud.switches queue </dev/null >/dev/null 2>&1
+}
 
 # A tmux server started from inside a Claude Code session inherits CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1,
 # and every `claude` launched in any window is then hardened (permission mode forced to default,
@@ -244,6 +261,55 @@ if [ ! -f "$ROOT/pantheon.toml" ]; then
   else
     "$PY" -m pantheon.wizard
   fi
+fi
+
+if [ "$1" = "--stop" ]; then
+  # stop Pantheon cleanly (pantheon/stop.py has the whole order). Step 1 here, in this terminal:
+  # wait until every Claude session is between turns (Ctrl+C cancels), ask before ending silent
+  # sessions or running Codex jobs, write state/stop_snapshot.json -- nothing is ended when it
+  # stops. `--ready` = the deck already waited on its own screen, so a session that started a
+  # turn since refuses the stop instead. Step 2 runs detached (setsid + nohup) so it outlives the
+  # tmux server it ends. Never falls through to the start path below.
+  shift
+  STATE="${PANTHEON_STATE_DIR:-$ROOT/state}"
+  mkdir -p "$STATE"
+  STOP_ENV=(PANTHEON_SESSION="$SESSION")
+  [ -n "$PANTHEON_STATE_DIR" ] && STOP_ENV+=(PANTHEON_STATE_DIR="$PANTHEON_STATE_DIR")
+  if [ "$1" = "--dry-run" ]; then
+    exec env "${STOP_ENV[@]}" "$PY" -m pantheon.stop dry-run
+  fi
+  WAITFLAG=""
+  for A in "$@"; do
+    [ "$A" = "--ready" ] && WAITFLAG="--no-wait"
+  done
+  # prepare prints only `op=<id>` on stdout; its messages and questions go to the terminal on
+  # stderr, and it reads its y/n from this terminal.
+  if ! OP_OUT="$(env "${STOP_ENV[@]}" "$PY" -m pantheon.stop prepare $WAITFLAG)"; then
+    echo "pantheon: not stopped; nothing was ended"
+    if [ -t 0 ]; then read -r -p "press Enter to close " _; fi
+    exit 1
+  fi
+  OP="$(printf '%s\n' "$OP_OUT" | sed -n 's/^op=//p' | tail -n 1)"
+  if [ -z "$OP" ]; then
+    echo "pantheon: not stopped; the stop gave no operation id; nothing was ended"
+    exit 1
+  fi
+  # Started BY THE TMUX SERVER (run-shell -b), like the freeze watcher below: a background child of
+  # an ssh session is ended with that session on this box (the desktop shortcut runs over ssh), so
+  # a child started here died before it opened its log (found 2026-12-17). setsid lets the job
+  # outlive the server it ends. No server = nothing to hand it to, so it runs here, in the
+  # foreground.
+  RUN_LINE="cd $(printf %q "$ROOT") && $(printf '%q ' "${STOP_ENV[@]}")setsid nohup $(printf %q "$PY") -m pantheon.stop run --op $(printf %q "$OP") >> $(printf %q "$STATE/stop.log") 2>&1 < /dev/null &"
+  if ! tmux has-session -t "=$SESSION" 2>/dev/null || ! tmux run-shell -b -t "=$SESSION" "$RUN_LINE"; then
+    env "${STOP_ENV[@]}" "$PY" -m pantheon.stop run --op "$OP" >> "$STATE/stop.log" 2>&1 < /dev/null
+  fi
+  if [ -t 0 ] && [ -t 1 ]; then
+    env "${STOP_ENV[@]}" "$PY" -m pantheon.stop wait --op "$OP"
+    read -r -p "press Enter to close " _
+  else
+    echo "pantheon: stopping (log: $STATE/stop.log)"
+  fi
+  exit 0
 fi
 
 if [ "$1" = "--restart" ]; then
@@ -293,7 +359,9 @@ if [ "$1" = "--restart" ]; then
       fi
     }
     fixed_window DECK 0 "$(wrap pantheon.deck)"
-    fixed_window QUEUE 1 "$(wrap pantheon.queue)"
+    # QUEUE off by default (it re-read the task notes every 5 s);
+    # PANTHEON_QUEUE=on or the budget window's `w` switch brings it back (queue_wanted, above).
+    queue_wanted && fixed_window QUEUE 1 "$(wrap pantheon.queue)"
     fixed_window BUDGET 2 "$HUD_CMD"
     # "NOTES" is opened on demand (`pantheon --notes`), by name at whatever index it landed
     # on -- respawn it only if it exists; do nothing otherwise.
@@ -310,6 +378,7 @@ if ! tmux has-session -t "$SESSION" 2>/dev/null; then
   # PANTHEON_STATE_DIR (pantheon/config.py) lets the launcher test lane keep its throwaway deck's
   # log and events out of the live deck's state folder; unset, this is the project's own state/.
   STATE="${PANTHEON_STATE_DIR:-$ROOT/state}"
+  NEW_SESSION=1
   mkdir -p "$STATE/agents" "$STATE/statusline" "$STATE/dispatch" "$STATE/limits"
   # The server-exit log, OFF by default: -v logs every
   # drawn character on tmux's only thread (93,706 lines/s, ~4 MB/s), which lagged every window;
@@ -370,7 +439,11 @@ if ! tmux has-session -t "$SESSION" 2>/dev/null; then
   esac
   tmux new-session -d -s "$SESSION" -n DECK  -c "$ROOT" "$(wrap pantheon.deck)"
   [ -n "$STARTED_D" ] && tmux set-option -s exit-empty on
-  tmux new-window  -t "$SESSION" -n QUEUE   -c "$ROOT" "$(wrap pantheon.queue)"
+  # QUEUE off by default; PANTHEON_QUEUE=on or the budget window's `w` switch brings it back
+  # (queue_wanted, above).
+  if queue_wanted; then
+    tmux new-window  -t "$SESSION" -n QUEUE   -c "$ROOT" "$(wrap pantheon.queue)"
+  fi
   # The budget window: the usage collector runs in the background of the same pane (its own
   # single-threaded process -- pantheon/hud/collector.py says why) and ends when the window does.
   HUD_CMD="bash -c '\"$PY\" -m pantheon.hud.collector & C=\$!; \"$PY\" -m pantheon.hud; kill \$C 2>/dev/null; echo; echo \"pantheon.hud exited - details in state/pantheon.log; press Enter to close\"; $PANE_HOLD'"
@@ -431,6 +504,8 @@ STATE="${PANTHEON_STATE_DIR:-$ROOT/state}"
 HEALTH_DIR="$STATE/health"
 [ "$SESSION" = pantheon ] || HEALTH_DIR="$HEALTH_DIR/$SESSION"
 mkdir -p "$HEALTH_DIR"
+# A fresh start after a stop: the stop's marker (pantheon/stop.py) would make the new watcher leave.
+[ -n "$NEW_SESSION" ] && rm -f "$HEALTH_DIR/stop_requested"
 WATCH_PID="$(cat "$HEALTH_DIR/watch.pid" 2>/dev/null)"
 # Started BY THE TMUX SERVER (run-shell -b), not from this shell: on MSYS2 a background child of an
 # ssh session holds that ssh connection open for its whole life even with 0-2 redirected, so

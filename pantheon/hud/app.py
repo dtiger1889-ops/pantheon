@@ -29,7 +29,8 @@ from .. import restart as restart_mod
 from ..widgets.footer import PhoneFooter, WindowBar, fit_footer, make_footer
 from ..models import AgentStatus, format_age, format_clock, parse_ts
 from ..session_view.approval import clip as approval_clip
-from . import calc, collector, planning, sources
+from .. import tmuxctl
+from . import calc, collector, planning, sources, switches
 
 log = logging.getLogger("pantheon.hud")
 
@@ -78,11 +79,42 @@ BUDGET - what this pane is telling you
   no reading  nobody has reported this number yet. Pantheon never
   yet         guesses one.
 
+  ccusage     reads every Claude and Codex log for today's cost and the
+              history. That is a lot of disk, so it stays off until you
+              turn it on here: c, or click it.
+  queue       the QUEUE window (F2) re-reads the Sprints notes every few
+  window      seconds, so it stays off too: w opens it, w again closes it.
+
   \\[appearance] hide on the budget card drops named fields: today, burn,
   resets, resets_in, runs_out, memory, as_of, trend, week, projection.
 
 Keys:  r  refresh now    ?  show or hide this help    q  close this window
+       c  ccusage on or off    w  queue window on or off
 """
+
+
+def switches_line(values: dict, width: int = DEFAULT_WIDTH) -> str:
+    """The budget window's two switches as one line of markup, each a clickable pill:
+    ` c  ccusage  off ` and ` w  queue window  off `, with a short reason after them when the
+    width allows. `on` is drawn in the primary pill so the change is seen, not only read."""
+    def pill(key: str, label: str, on: bool, action: str) -> tuple[str, int]:
+        word = "on" if on else "off"
+        bg = theme.TOKENS["pill_primary"] if on else theme.TOKENS["pill"]
+        fg = theme.TOKENS["pill_primary_fg"] if on else theme.TOKENS["dim"]
+        text = (f"[@click=app.{action}][on {bg}] [bold {theme.TOKENS['chrome']}]{key}[/] "
+                f"[{theme.TOKENS['foreground']}]{label}[/] [bold {fg}]{word}[/] [/][/]")
+        return text, len(f" {key} {label} {word} ")
+
+    one, n1 = pill("c", "ccusage", values.get("ccusage", False), "toggle_ccusage")
+    two, n2 = pill("w", "queue window", values.get("queue", False), "toggle_queue")
+    line = f"{one}  {two}"
+    reason = "both read a lot of disk, so they stay off until you turn them on"
+    short = "both read a lot of disk"
+    used = n1 + 2 + n2
+    for tail in (reason, short):
+        if used + 3 + len(tail) <= width:
+            return f"{line}   [{theme.TOKENS['dim']}]{tail}[/]"
+    return line
 
 
 # --------------------------------------------------------------------------- formatting
@@ -990,13 +1022,15 @@ def is_stale(picture: dict, max_age_s: int = STALE_AFTER_SECONDS, now=None) -> b
 # --------------------------------------------------------------------------- the app
 
 class HudApp(App):
-    """One window: a block per provider. `r` refreshes, `?` explains, `q` closes."""
+    """One window: a block per provider. `r` refreshes, `c`/`w` flip the ccusage and queue-window
+    switches (hud/switches.py), `?` explains, `q` closes."""
 
     CSS = """
     Screen { background: $background; }
     #hud-window-bar { height: 1; background: $panel; color: $primary; text-style: bold; padding: 0 1; }
     #hud-cards { height: auto; padding: 1 1 0 1; }
     #hud-readat { height: 1; padding: 0 1; color: $text-muted; }
+    #hud-switches { height: 1; padding: 0 1; }
     #hud-history { height: auto; margin: 0 1; }
     #hud-body { padding: 1 1; height: auto; }
     #hud-help { padding: 1 1; height: auto; background: $panel; }
@@ -1004,14 +1038,18 @@ class HudApp(App):
     """
     BINDINGS = [
         ("r", "refresh", "refresh"),
+        ("c", "toggle_ccusage", "ccusage"),       # hud/switches.py: both start off
+        ("w", "toggle_queue", "queue window"),
         ("question_mark", "help", "keys"),
         ("R", "restart", "restart"),   # pantheon/restart.py (the footer has room here)
         ("q", "quit", "quit"),
     ]
 
-    def __init__(self, cfg=None, start_refresher: bool = True) -> None:
+    def __init__(self, cfg=None, start_refresher: bool = True, tmux_run=None) -> None:
         super().__init__()
         self.cfg = cfg or config.load()
+        # How the queue switch talks to tmux (tests pass a fake; hud/switches.py).
+        self.tmux_run = tmux_run or tmuxctl.run
         # True when the collector process runs beside this window (bin/pantheon starts it in the
         # same pane; pantheon/hud/collector.py); `r` then asks it for fresh numbers. False (tests,
         # a bare `python -m pantheon.hud`): only the saved file is read, nothing is asked.
@@ -1028,6 +1066,8 @@ class HudApp(App):
             yield ProviderCard("claude", cfg=self.cfg, id="hud-window-card-claude")
             yield ProviderCard("codex", cfg=self.cfg, id="hud-window-card-codex")
         yield Static("", id="hud-readat")
+        # The ccusage and queue-window switches: shown at every width, both off by default.
+        yield Static("", id="hud-switches")
         yield HistoryPanel(cfg=self.cfg, id="hud-history")
         with Vertical(id="hud-body-wrap"):
             yield Static("", id="hud-body")
@@ -1103,6 +1143,7 @@ class HudApp(App):
             self.query_one("#hud-readat", Static).update(
                 f"read at {_fmt_clock(picture.get('fetched_at'), self.cfg.appearance_settings().clock)}"
             )
+            self._paint_switches()
         except Exception as exc:  # a bad file must not blank the deck
             self.show_message("Something went wrong drawing the budget; details in the log file.")
             self._log_traceback(exc)
@@ -1123,6 +1164,15 @@ class HudApp(App):
     def _redraw_history(self, picture: dict) -> None:
         try:
             self.query_one("#hud-history", HistoryPanel).update_data(picture.get("history") or {})
+        except Exception:
+            pass
+
+    def _paint_switches(self) -> None:
+        try:
+            width = max(40, (self.size.width or DEFAULT_WIDTH) - 2)
+            self.query_one("#hud-switches", Static).update(
+                switches_line(switches.read(self.cfg), width)
+            )
         except Exception:
             pass
 
@@ -1152,6 +1202,44 @@ class HudApp(App):
         else:
             self.show_message("Reading the saved usage file.")
         self.redraw()
+
+    def action_toggle_ccusage(self) -> None:
+        """`c` (or a click): ccusage on or off. The collector reads the switch on every pass."""
+        on = not switches.read(self.cfg)["ccusage"]
+        try:
+            switches.set_switch(self.cfg, "ccusage", on)
+        except OSError as exc:
+            self.show_message("Could not save the ccusage switch; nothing changed.")
+            self._log_traceback(exc)
+            return
+        if on and self.start_refresher:
+            collector.poke(self.cfg)   # run it now, not at the next minute
+        if on:
+            self.show_message("ccusage is on: cost and history fill in within a minute. "
+                              "c turns it off again.")
+        else:
+            self.show_message("ccusage is off: it will not run again until you turn it on here.")
+        self._paint_switches()
+
+    def action_toggle_queue(self) -> None:
+        """`w` (or a click): the QUEUE window on or off, opened or closed right away."""
+        on = not switches.read(self.cfg)["queue"]
+        try:
+            switches.set_switch(self.cfg, "queue", on)
+        except OSError as exc:
+            self.show_message("Could not save the queue window switch; nothing changed.")
+            self._log_traceback(exc)
+            return
+        if on:
+            done = switches.open_queue(self.cfg, run=self.tmux_run)
+            self.show_message("Queue window is on: F2 shows it. w turns it off again." if done
+                              else "Queue window is on, but tmux would not open it; "
+                                   "it opens on the next restart.")
+        else:
+            done = switches.close_queue(self.cfg, run=self.tmux_run)
+            self.show_message("Queue window is off and closed; it stays off until you turn it on."
+                              if done else "Queue window is off, but tmux would not close it.")
+        self._paint_switches()
 
     def action_restart(self) -> None:
         """`R`: the same restart screens as the deck (pantheon/restart.py)."""

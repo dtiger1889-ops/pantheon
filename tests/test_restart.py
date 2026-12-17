@@ -462,3 +462,123 @@ def test_silent_confirm_no_runs_nothing(tmp_path, fake):
     seen = _drive_silent(tmp_path, fake, ["n"])
     assert fake.calls == []
     assert seen["status"] == restart_mod.CANCELLED
+
+
+# ---- stop Pantheon from the `R` menu (specs/S-stop.md step 5)
+
+
+def test_launcher_line_for_stop(tmp_path):
+    from pantheon import config as config_mod
+    from pantheon import stop as stop_mod
+    cfg = config_mod.Config(state_dir=str(tmp_path / "state"))
+    line = restart_mod.launcher_line(cfg, root=tmp_path / "c", stop=True, silent_ok=["q1"], codex_ok=["j1", "j2"])
+    assert line.startswith("PANTHEON_SESSION=pantheon ")
+    assert " --stop --ready --no-attach " in line and "--restart" not in line
+    assert f"{stop_mod.CODEX_OK_ENV}=j1,j2 " in line and "PANTHEON_RESTART_SILENT_OK=q1 " in line
+    assert "stop.log" in line and line.endswith("&")
+    plain = restart_mod.launcher_line(cfg, root=tmp_path / "c", stop=True)
+    assert stop_mod.CODEX_OK_ENV not in plain
+
+
+def _drive_stop(tmp_path, fake, rows, keys_after):
+    import asyncio
+    from pantheon.deck import app as deck_app
+
+    app = _app(tmp_path)
+    seen = {"screens": []}
+
+    async def drive():
+        orig = restart_mod.ask
+
+        def ask(a, cfg, say, run=None, rows_source=None):
+            return orig(a, cfg, say, run=run, rows_source=lambda cfg: rows())
+        deck_app.restart_mod.ask = ask
+        try:
+            async with app.run_test(size=(160, 50)) as pilot:
+                await pilot.pause()
+                await pilot.press("R")
+                await pilot.pause()
+                seen["pick"] = app.screen
+                for key in ["s", *keys_after]:
+                    await pilot.press(key)
+                    await pilot.pause()
+                    await pilot.pause()
+                    seen["screens"].append(app.screen)
+                seen["status"] = _status(app)
+        finally:
+            deck_app.restart_mod.ask = orig
+
+    asyncio.run(drive())
+    return seen
+
+
+def test_R_then_s_asks_to_stop_and_esc_sends_nothing(tmp_path, fake):
+    seen = _drive_stop(tmp_path, fake, lambda: [], ["escape"])
+    assert isinstance(seen["pick"], Pick)
+    assert [o.label for o in seen["pick"].options][2] == restart_mod.STOP_LABEL
+    assert seen["pick"].options[2].key == "s"
+    first = seen["screens"][0]
+    assert isinstance(first, Confirm) and first.question == restart_mod.CONFIRM_STOP and first.danger
+    assert fake.calls == []
+    assert seen["status"] == restart_mod.CANCELLED
+
+
+def test_R_then_s_then_no_sends_nothing(tmp_path, fake):
+    seen = _drive_stop(tmp_path, fake, lambda: [], ["n"])
+    assert fake.calls == []
+    assert seen["status"] == restart_mod.CANCELLED
+
+
+def test_stop_yes_with_nobody_busy_hands_the_stop_to_tmux(tmp_path, fake):
+    seen = _drive_stop(tmp_path, fake, lambda: [], ["y"])
+    assert len(fake.calls) == 1 and fake.calls[0][:2] == ("run-shell", "-b")
+    assert "--stop --ready --no-attach" in fake.calls[0][2]
+    assert seen["status"] == restart_mod.STARTED_STOP
+
+
+def test_stop_waits_for_a_busy_session_under_its_own_title(tmp_path, fake):
+    seen = _drive_stop(tmp_path, fake, lambda: [_busy_row()], ["y"])
+    wait = seen["screens"][-1]
+    assert isinstance(wait, restart_mod.RestartWait)
+    assert wait._title == restart_mod.WAIT_STOP_TITLE
+    assert fake.calls == []
+
+
+def test_stop_asks_about_a_running_codex_job_and_passes_its_id(tmp_path, fake):
+    from pantheon.models import AgentState, AgentStatus
+    job = AgentState(session_id="cx-s", provider="codex", status=AgentStatus.RUNNING, cwd="C:/p/x",
+                     window_index=6, window_name="codex:x", tmux_session="pantheon", in_pantheon=True,
+                     job_id="job-9")
+    seen = _drive_stop(tmp_path, fake, lambda: [job], ["y"])
+    asked = seen["screens"][-1]
+    assert isinstance(asked, Confirm) and asked.question == restart_mod.CONFIRM_CODEX_STOP
+    assert fake.calls == []
+    second = tmp_path / "again"
+    second.mkdir()
+    seen = _drive_stop(second, fake, lambda: [job], ["y", "y"])
+    assert len(fake.calls) == 1 and "PANTHEON_STOP_CODEX_OK=job-9,cx-s " in fake.calls[0][2]
+
+
+@pytest.mark.parametrize("which", ["queue", "hud", "supervisor"])
+def test_standalone_windows_offer_stop(tmp_path, fake, which):
+    import asyncio
+
+    app = _standalone_apps(tmp_path)[which]
+    seen = {}
+
+    async def drive():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("R")
+            await pilot.pause()
+            seen["labels"] = [o.label for o in app.screen.options]
+            await pilot.press("s")
+            await pilot.pause()
+            seen["question"] = getattr(app.screen, "question", None)
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(drive())
+    assert restart_mod.STOP_LABEL in seen["labels"]
+    assert seen["question"] == restart_mod.CONFIRM_STOP
+    assert fake.calls == []

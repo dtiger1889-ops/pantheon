@@ -217,19 +217,22 @@ def test_R_menu_lists_restart_everything_first_and_deck_only_second(walk_deck, t
     lab = walk_deck
     _boot(lab, tmp_path)
     lab.press(DECK, "R")
-    screen = lab.wait_for_text(DECK, "restart what?")
+    screen = lab.wait_for_text(DECK, "restart or stop?")
     assert "Restart everything" in screen and "Restart deck only" in screen, screen
     assert screen.index("Restart everything") < screen.index("Restart deck only"), screen
+    assert "Stop Pantheon" in screen, screen
     lab.press(DECK, "Escape")
-    lab.wait_for_gone(DECK, "restart what?")
+    lab.wait_for_gone(DECK, "restart or stop?")
 
 
-def test_f2_and_f3_reach_the_queue_and_budget_windows(walk_deck, tmp_path):
+def test_f3_reaches_the_budget_window_and_f2_does_nothing_with_queue_off(walk_deck, tmp_path):
+    """QUEUE is off by default, so BUDGET sits at index 1 and F2 has no window to reach."""
     lab = walk_deck
     _boot(lab, tmp_path)
-    lab.press_client("F2")
-    lab.wait_for_client_window(1)
     lab.press_client("F3")
-    lab.wait_for_client_window(2)
+    lab.wait_for_client_window(1)
+    lab.press_client("F2")
+    time.sleep(1.0)
+    assert lab.client_window() == 1, "F2 moved the client although no QUEUE window exists"
     lab.press_client("F1")
     lab.wait_for_client_window(0)

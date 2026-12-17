@@ -502,6 +502,9 @@ class Config:
     refresh_seconds: int = 5  # how often a pane's timer re-reads; the queue pane treats 0 as
                               # manual only (no timer -- the `r` key still re-reads by hand)
     ccusage_version: str = "latest"  # pin once it works, e.g. "17.2.0"
+    ccusage_enabled: bool = False  # off by default: each run re-read every Claude log (GBs);
+                                   # lead suspect in system-disk stalls. The budget window's `c` switch
+                                   # turns it on too (pantheon/hud/switches.py).
     default_provider: str = "claude"
     max_agents: int = 4  # concurrency guard
     task_source: str = "obsidian_base"  # "obsidian_base" | "standalone"

@@ -76,6 +76,7 @@ deck (tmux window 0) - THE PIT: who is running, and what they need
          r = the deck only (deck, queue, budget; agents keep running,
          `pantheon --restart`; a session beside the list goes back to its
          own window first, an open editor to its own EDIT window)
+         s = stop Pantheon (every window and session ends; waits for turns first)
     q    quit this deck window only; your agents keep running (asks first)
 
   the table of agents on the right, one row per agent
@@ -127,14 +128,18 @@ queue (tmux window 1) - the task list from the vault
   o    open this task's note (Obsidian, or an editor for a standalone folder)
   ?    show this list of keys
   R    restart everything (sessions come back), or the deck only
+       s = stop Pantheon (every window and session ends; waits for turns first)
   q    quit this queue window only; your agents keep running (asks first)
   every key above is also a button under the highlighted row"""
 
 HUD = """\
 hud (tmux window 2) - usage, budget and burn rate
   r    refresh the usage numbers now
+  c    ccusage on or off (off until you turn it on; it reads a lot of disk)
+  w    queue window on or off (opens or closes it now; off until you turn it on)
   ?    show this list of keys
   R    restart everything (sessions come back), or the deck only
+       s = stop Pantheon (every window and session ends; waits for turns first)
   q    quit this usage window only; your agents keep running (asks first)"""
 
 TOOLS = """\

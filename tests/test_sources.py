@@ -1,5 +1,6 @@
 """Reading the three local usage sources. Fixtures carry the real shapes, captured
 2026-09-01 from Claude Code's statusline docs, `ccusage` output, and a Codex session log."""
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -320,6 +321,7 @@ def test_collect_merges_live_percentages_with_history_cost(cfg, tmp_path, monkey
 
     monkeypatch.setattr(sources, "run_json", fake_run_json)
     monkeypatch.setattr(sources, "_now_epoch", lambda: _STATUSLINE_CLOCK)  # before the fixtures' resets
+    cfg = dataclasses.replace(cfg, ccusage_enabled=True)  # off by default since 2026-12-17
     picture = sources.collect(cfg)
 
     # `slow_fetched_at` / `writer` added 2026-09-26.
@@ -347,11 +349,22 @@ def test_collect_falls_back_to_history_when_nothing_is_live(cfg, monkeypatch):
         }[argv[2]]
 
     monkeypatch.setattr(sources, "run_json", fake_run_json)
+    cfg = dataclasses.replace(cfg, ccusage_enabled=True)  # off by default since 2026-12-17
     picture = sources.collect(cfg)
     assert picture["claude"]["source"] == "ccusage"
     assert picture["claude"]["note"] == "from history"
     assert picture["claude"]["five_hour_pct"] is None
     assert picture["history"]["claude_pct"] == []
+
+
+def test_collect_never_runs_ccusage_by_default(cfg, monkeypatch):
+    """Each ccusage run re-read GBs of Claude logs, a lead suspect in C: drive stalls (2026-12-17)."""
+    ran = []
+    monkeypatch.setattr(sources, "run_json", lambda argv, env=None, timeout=60: ran.append(argv))
+    picture = sources.collect(cfg)
+    assert ran == []
+    assert picture["claude"]["note"] == "ccusage off"
+    assert picture["codex"]["note"] == "ccusage off"
 
 
 def test_history_keeps_each_reading_with_its_window_reset_time():

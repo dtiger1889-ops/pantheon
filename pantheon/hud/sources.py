@@ -682,7 +682,16 @@ def collect(cfg, write: bool = True, slow: bool = True, poll_account: bool = Fal
     stamp = utcnow_iso()
     previous = read_hud(cfg)
 
-    if slow:
+    # ccusage runs only when `ccusage_enabled` is set or the budget window's `c` switch is on
+    # (hud/switches.py); the switch file is read on every pass, so a flip needs no restart.
+    from . import switches
+    if slow and not switches.ccusage_on(cfg):
+        claude_backup = ProviderUsage(provider="claude", source="unknown", note="ccusage off",
+                                      fetched_at=stamp)
+        codex_backup = ProviderUsage(provider="codex", source="unknown", note="ccusage off",
+                                     fetched_at=stamp)
+        slow_stamp = stamp
+    elif slow:
         claude_backup, codex_backup = claude_from_ccusage(cfg), codex_from_ccusage(cfg)
         slow_stamp = stamp
     else:

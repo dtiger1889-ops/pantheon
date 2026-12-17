@@ -1102,3 +1102,69 @@ def test_a_final_probe_that_times_out_still_ends_and_restarts(tmp_path):
     rig.w.cycle()
     _freeze(rig)
     assert len(_kills(rig)) == 1 and len(rig.restarts) == 1
+
+
+# --------------------------------------------------------------------------- the stop marker
+
+
+def _mark_stop(rig, age=0.0):
+    path = watch.stop_path(rig.cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"op": "op1", "at": rig.clock() - age}))
+
+
+def test_a_fresh_stop_marker_makes_the_watcher_leave_without_restart_or_alert(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok", "gone"])
+    rig.w.cycle()
+    _mark_stop(rig)
+    assert rig.w.cycle() == watch.STOPPING
+    assert rig.w.leaving
+    assert rig.restarts == [] and rig.alerts == [] and _kills(rig) == []
+    assert not list(watch.health_dir(rig.cfg).glob("exit-*"))
+    assert rig.w.loop(max_cycles=5) == 1                  # it leaves on its first pass
+
+
+def test_a_stop_arriving_while_the_server_is_ended_skips_the_relaunch(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    real_spawn = rig.spawn
+
+    def spawn(argv, timeout, env=None):
+        if "taskkill" in Path(argv[0]).name:
+            _mark_stop(rig)                               # the stop writes its marker mid-kill
+        return real_spawn(argv, timeout, env)
+    rig.w.spawn = spawn
+    rig.w.cycle()
+    _freeze(rig)
+    assert len(_kills(rig)) == 1
+    assert rig.restarts == []
+    assert rig.w.leaving
+
+
+def test_a_stale_stop_marker_changes_nothing(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    _mark_stop(rig, age=watch.STOP_FRESH_SECONDS + 60)
+    rig.w.cycle()
+    _freeze(rig)
+    assert len(_kills(rig)) == 1 and len(rig.restarts) == 1
+
+
+def test_a_fresh_stop_marker_stops_a_planned_restart(tmp_path):
+    rig = _planned_rig(tmp_path)
+    _mark_stop(rig)
+    rig.w.planned_restart(25000)
+    assert _restarts(rig) == [] and rig.alerts == [] and rig.w.leaving
+
+
+def test_claim_deletes_a_stale_marker_and_keeps_a_fresh_one(tmp_path):
+    cfg = _cfg(tmp_path)
+    path = watch.stop_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    now = 1_800_000_000.0
+    path.write_text(json.dumps({"op": "x", "at": now - watch.STOP_FRESH_SECONDS - 1}))
+    assert watch.claim(cfg, now=now)
+    assert not path.exists()
+    watch.release(cfg)
+    path.write_text(json.dumps({"op": "x", "at": now - 5}))
+    assert watch.claim(cfg, now=now)
+    assert path.exists()
+    watch.release(cfg)

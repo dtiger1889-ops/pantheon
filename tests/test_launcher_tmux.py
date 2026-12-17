@@ -35,11 +35,11 @@ pytestmark = [
 ]
 
 
-def test_no_attach_opens_deck_queue_and_budget(started):
+def test_no_attach_opens_deck_and_budget_and_no_queue(started):
+    """QUEUE is off by default; PANTHEON_QUEUE=on brings it back."""
     rows = started.windows()
-    assert [(index, name) for index, name, _ in rows][:3] == [
-        (0, "DECK"), (1, "QUEUE"), (2, "BUDGET"),
-    ]
+    assert [(index, name) for index, name, _ in rows][:2] == [(0, "DECK"), (1, "BUDGET")]
+    assert "QUEUE" not in {name for _, name, _ in rows}
 
 
 def test_the_throwaway_deck_writes_into_its_own_state_folder(started):
@@ -126,7 +126,7 @@ def test_health_switched_off_starts_the_server_without_its_log(launcher):
         text = (original.decode("utf-8") if original else "") + "\n[health]\nenabled = false\n"
         toml_path.write_text(text, encoding="utf-8", newline="")
         launcher.run("--no-attach")
-        wait_until(lambda: len(launcher.windows()) >= 3, "the three deck windows never appeared")
+        wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
         folder = launcher.state_dir / "health" / SESSION / "tmux-log"
         assert not list(folder.glob("tmux-server-*.log")), "the server logged with the watcher off"
         assert not list(ROOT.glob("tmux-server-*.log")), "a server log landed in the checkout"
@@ -206,7 +206,7 @@ def test_the_back_to_deck_key_follows_pantheon_toml(launcher, tmp_path):
         text = (original.decode("utf-8") if original else "") + '\n[keys]\nback_to_deck = "F9"\n'
         toml_path.write_text(text, encoding="utf-8", newline="")
         launcher.run("--no-attach")
-        wait_until(lambda: len(launcher.windows()) >= 3, "the three deck windows never appeared")
+        wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
         cp = launcher.tmux("list-keys", "-T", "root")
         lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
         assert any(ln.startswith("bind-key -T root F9") and "select-window -t :=DECK" in ln for ln in lines), \
@@ -219,9 +219,9 @@ def test_the_back_to_deck_key_follows_pantheon_toml(launcher, tmp_path):
 
 
 def test_window_names_are_uppercase_role_labels_not_program_paths(started):
-    """`tmux list-windows` shows DECK/QUEUE/BUDGET, never a program path."""
+    """`tmux list-windows` shows DECK/BUDGET, never a program path."""
     names = {name for _index, name, _pane in started.windows()}
-    assert {"DECK", "QUEUE", "BUDGET"} <= names
+    assert {"DECK", "BUDGET"} <= names
     assert not any("python" in n.lower() or "\\" in n or "/" in n for n in names)
 
 
@@ -257,7 +257,7 @@ def test_f8_closes_an_agent_window_after_y(started):
     wait_until(lambda: "close agent?" in _outer_screen(started), "F8 never asked y/n")
     _press_on_client(started, "y")
     wait_until(lambda: 3 not in {i for i, _, _ in started.windows()}, "y did not close the agent window")
-    assert {"DECK", "QUEUE", "BUDGET"} <= {name for _, name, _ in started.windows()}
+    assert {"DECK", "BUDGET"} <= {name for _, name, _ in started.windows()}
 
 
 def test_f8_then_n_keeps_the_agent_window(started):
@@ -312,10 +312,11 @@ def test_restart_keeps_agent_windows_and_respawns_the_deck(started):
     started.tmux("new-window", "-d", "-t", f"{SESSION}:3", "-n", "agent", "sleep 600")
     before = {index: pane for index, _, pane in started.windows()}
     started.run("--restart")
-    wait_until(lambda: len(started.windows()) >= 4, "windows disappeared over --restart")
+    wait_until(lambda: len(started.windows()) >= 3, "windows disappeared over --restart")
     after = {index: (name, pane) for index, name, pane in started.windows()}
     assert 3 in after and after[3][1] == before[3], "the agent window did not survive --restart"
-    for index, name in ((0, "DECK"), (1, "QUEUE"), (2, "BUDGET")):
+    assert "QUEUE" not in {name for name, _ in after.values()}, "--restart brought QUEUE back"
+    for index, name in ((0, "DECK"), (1, "BUDGET")):
         assert after[index][0] == name
         assert after[index][1] != before[index], f"window {index} was not respawned"
 
@@ -326,16 +327,150 @@ def test_restart_all_removes_everything_then_starts_fresh(started):
     started.run("--restart", "--all")
     # the restart now finishes in a detached process, so the old windows are still there
     # for a moment after the launcher returns -- wait for the fresh set, not just any three.
-    wait_until(lambda: (lambda w: len(w) >= 3 and 3 not in {i for i, _, _ in w}
+    wait_until(lambda: (lambda w: len(w) >= 2 and 3 not in {i for i, _, _ in w}
                         and all(x[2] != before.get(x[0]) for x in w))(started.windows()),
                "the deck never came back after --restart --all")
     after = {index: (name, pid) for index, name, pid in started.windows()}
     assert 3 not in after, "the agent window survived --restart --all"
     assert [(index, name) for index, (name, _) in sorted(after.items())] == [
-        (0, "DECK"), (1, "QUEUE"), (2, "BUDGET"),
+        (0, "DECK"), (1, "BUDGET"),
     ]
-    for index in (0, 1, 2):
+    for index in (0, 1):
         assert after[index][1] != before[index], f"window {index} was not started fresh"
+
+
+def _deck_names(launcher) -> set:
+    wait_until(lambda: {"DECK", "BUDGET"} <= {n for _, n, _ in launcher.windows()},
+               "the deck and budget windows never appeared")
+    return {name for _, name, _ in launcher.windows()}
+
+
+def test_a_fresh_start_opens_queue_only_when_the_budget_switch_says_so(launcher):
+    """The QUEUE window is off by default; the budget window's `w` switch
+    (<state>/hud_switches.json, pantheon/hud/switches.py) is what brings it back."""
+    launcher.env.pop("PANTHEON_QUEUE", None)
+    switch = launcher.state_dir / "hud_switches.json"
+    switch.write_text('{"ccusage": false, "queue": true}\n', encoding="utf-8")
+    launcher.run("--no-attach")
+    assert "QUEUE" in _deck_names(launcher), "the switch was on but no QUEUE window opened"
+
+
+def test_a_fresh_start_leaves_queue_closed_with_the_switch_off(launcher):
+    launcher.env.pop("PANTHEON_QUEUE", None)
+    switch = launcher.state_dir / "hud_switches.json"
+    switch.write_text('{"ccusage": true, "queue": false}\n', encoding="utf-8")
+    launcher.run("--no-attach")
+    names = _deck_names(launcher)
+    time.sleep(1.0)   # the launcher has returned; nothing opens QUEUE later either
+    assert "QUEUE" not in names | {n for _, n, _ in launcher.windows()}
+
+
+def test_restart_reopens_queue_when_the_switch_was_turned_on(launcher):
+    launcher.env.pop("PANTHEON_QUEUE", None)
+    launcher.run("--no-attach")
+    assert "QUEUE" not in _deck_names(launcher)
+    (launcher.state_dir / "hud_switches.json").write_text('{"queue": true}\n', encoding="utf-8")
+    launcher.run("--restart")
+    assert "QUEUE" in _deck_names(launcher), "--restart ignored the queue switch"
+
+
+# ---- `--stop` (specs/S-stop.md step 4): every stop here runs on the throwaway server only
+
+
+def _stop_result(launcher) -> dict:
+    import json
+    try:
+        return json.loads((launcher.state_dir / "stop_result.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _alive_pids(pids) -> set:
+    from pathlib import Path as _P
+    return {p for p in pids if _P(f"/proc/{p}").exists()}
+
+
+def _pantheon_tree(launcher) -> tuple[int, set]:
+    """(server pid, every pid under the throwaway session's panes and under the server)."""
+    from pantheon import stop as stop_mod
+    server = int(launcher.tmux("display-message", "-p", "#{pid}").stdout.strip())
+    panes = [int(p) for p in launcher.tmux("list-panes", "-s", "-t", f"={SESSION}", "-F",
+                                           "#{pane_pid}").stdout.split()]
+    table = stop_mod.scan()
+    kids = stop_mod._children(table)
+    tree = stop_mod._descendants(panes + kids.get(server, []), kids, set(), set())
+    return server, tree
+
+
+def _watcher_pid(launcher) -> int:
+    path = launcher.state_dir / "health" / SESSION / "watch.pid"
+
+    def alive():
+        try:
+            pid = int(path.read_text().strip())
+        except (OSError, ValueError):
+            return None
+        return pid if _alive_pids([pid]) else None
+    return wait_until(alive, "the throwaway watcher never started", timeout=90)
+
+
+def _check_everything_ended(launcher, server, tree, watcher) -> None:
+    gone = lambda: not _alive_pids({server, watcher, *tree})   # noqa: E731
+    wait_until(gone, f"still alive after --stop: {_alive_pids({server, watcher, *tree})}", timeout=150)
+    result = wait_until(lambda: _stop_result(launcher).get("finished_at") and _stop_result(launcher),
+                        "no stop_result.json", timeout=60)
+    assert result["server"] == "ended", result
+    assert result["left"] == [], result
+    assert result["watcher"] == "ended", result
+    assert launcher.tmux("list-sessions").returncode != 0, "the throwaway server still answers"
+
+
+def test_stop_ends_the_session_the_server_and_every_pane_process(started):
+    watcher = _watcher_pid(started)
+    started.tmux("new-window", "-d", "-t", f"{SESSION}:", "-n", "agent", "sleep 600")
+    wait_until(lambda: "agent" in {n for _, n, _ in started.windows()}, "the agent window never opened")
+    server, tree = _pantheon_tree(started)
+    cp = started.run("--stop")
+    assert cp.returncode == 0, cp.stdout
+    _check_everything_ended(started, server, tree, watcher)
+
+
+def test_stop_keeps_the_server_when_another_session_shares_it(started):
+    _new_session(started, "other")
+    _new_session(started, "pantheon-test-x")           # named like Pantheon's, not in its group
+    cp = started.run("--stop")
+    assert cp.returncode == 0, cp.stdout
+    result = wait_until(lambda: _stop_result(started).get("finished_at") and _stop_result(started),
+                        "no stop_result.json", timeout=150)
+    sessions = started.sessions()
+    assert "other" in sessions and "pantheon-test-x" in sessions
+    assert SESSION not in sessions
+    assert result["server"] == "kept", result
+
+
+def test_stop_dry_run_ends_nothing(started):
+    before = (started.sessions(), started.windows())
+    cp = started.run("--stop", "--dry-run")
+    assert cp.returncode == 0, cp.stdout
+    assert "sessions it would end: " + SESSION in cp.stdout
+    assert (started.sessions(), started.windows()) == before
+    assert not (started.state_dir / "stop_result.json").exists()
+
+
+def test_stop_from_inside_the_deck_survives_the_server(started, monkeypatch):
+    """The `R` route: the exact line `restart.hand_stop` gives tmux, run by the server itself."""
+    from pantheon import config as config_mod
+    from pantheon import restart as restart_mod
+    monkeypatch.setenv("PANTHEON_STATE_DIR", str(started.state_dir))
+    cfg = config_mod.Config(state_dir=str(started.state_dir), tmux_session=SESSION)
+    watcher = _watcher_pid(started)
+    started.tmux("new-window", "-d", "-t", f"{SESSION}:", "-n", "agent", "sleep 600")
+    wait_until(lambda: "agent" in {n for _, n, _ in started.windows()}, "the agent window never opened")
+    server, tree = _pantheon_tree(started)
+    line = restart_mod.launcher_line(cfg, root=ROOT, stop=True)
+    assert " --stop --ready --no-attach " in line
+    assert started.tmux("run-shell", "-b", line).returncode == 0
+    _check_everything_ended(started, server, tree, watcher)
 
 
 PTY_ATTACH = ROOT / "bin" / "pty-attach"

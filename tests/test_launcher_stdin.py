@@ -48,8 +48,10 @@ def test_every_crash_wrapper_ends_on_the_server_pid_not_the_socket():
     # for the dead server and four wrappers lived on (2026-10-05). Every tail (the VOICE window's
     # made five) uses PANE_HOLD, which runs no tmux client and so reads no terminal input.
     source = LAUNCHER.read_text()
+    # `--stop`'s own "press Enter to close" prompts (`read -r -p`) end a terminal, not a pane.
     tails = [l for l in source.splitlines()
-             if "press Enter to close" in l and not l.lstrip().startswith("#")]
+             if "press Enter to close" in l and not l.lstrip().startswith("#")
+             and "read -r -p" not in l]
     assert len(tails) == 5
     assert all("$PANE_HOLD'" in l and "has-session" not in l for l in tails)
     hold = _pane_hold()
