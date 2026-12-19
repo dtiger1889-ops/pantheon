@@ -448,6 +448,17 @@ def test_stop_keeps_the_server_when_another_session_shares_it(started):
     assert result["server"] == "kept", result
 
 
+def test_stop_reads_when_the_real_session_was_made(started):
+    """The reopen-after-stop guard needs the session's creation time from a real tmux: a fake
+    hid that `display-message -t =name` answers blank."""
+    from pantheon import config as config_mod
+    from pantheon import stop as stop_mod
+
+    cfg = config_mod.Config(state_dir=str(started.state_dir), tmux_session=SESSION)
+    created = stop_mod.session_created(cfg, run=lambda *a, **k: started.tmux(*a))
+    assert created is not None and abs(time.time() - created) < 600
+
+
 def test_stop_dry_run_ends_nothing(started):
     before = (started.sessions(), started.windows())
     cp = started.run("--stop", "--dry-run")

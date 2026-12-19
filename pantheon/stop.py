@@ -161,9 +161,10 @@ def _mtime(path: Path) -> Optional[float]:
 
 
 def session_created(cfg: config_mod.Config, run: Optional[Callable] = None) -> Optional[float]:
-    """When the base tmux session was made (epoch seconds), or None."""
+    """When the base tmux session was made (epoch seconds), or None. The target needs the trailing
+    colon: `display-message -t =name` answers blank, `-t =name:` answers the session."""
     run = run or tmuxctl.run
-    cp = run("display-message", "-p", "-t", f"={cfg.tmux_session}", "#{session_created}",
+    cp = run("display-message", "-p", "-t", f"={cfg.tmux_session}:", "#{session_created}",
              tmux=cfg.tools.tmux)
     try:
         return float((cp.stdout or "").strip()) if _ok(cp) else None
