@@ -59,7 +59,7 @@ STOP_LABEL = "Stop Pantheon"
 STOP_DETAIL = "every window and session ends; nothing restarts"
 CONFIRM_STOP = "stop Pantheon? every window closes and every agent session ends"
 CONFIRM_STOP_BODY = ("waits until every session is between turns; running Codex jobs stop too; "
-                     "each Claude conversation id is saved in state/stop_result.json; open "
+                     "each Claude conversation is saved and reopens when you open "
                      "Pantheon again from its desktop icon")
 WAIT_STOP_TITLE = "waiting for these sessions to finish their turn before stopping"
 CONFIRM_SILENT_STOP = "these sessions have been silent for 10+ minutes -- stop them anyway?"

@@ -47,6 +47,7 @@ from .. import orphan as orphan_mod
 from ..keepalive import KeepAlive
 from .. import restart as restart_mod
 from .. import fullrestart as fullrestart_mod
+from .. import stop as stop_mod
 from ..health import status as health_status_mod
 from ..widgets.footer import PhoneFooter, fit_footer, make_footer
 from ..widgets.tips import TipBar, compute_tips
@@ -397,6 +398,11 @@ class DeckApp(KeepAlive, App):
         # a render did exactly that to the live server on 2026-09-27.
         if self.cfg.assistant_settings().enabled and tmuxctl.in_tmux():
             self.run_worker(lambda: self._assistant_worker(stage_after=False), thread=True)
+        # the first deck of a fresh start after "Stop Pantheon" reopens each session the stop
+        # saved, on its own conversation, once (pantheon/stop.py reopen_after_stop). Same
+        # inside-tmux rule as the Assistant: a render or a script must never open windows.
+        if self._feed_owner and tmuxctl.in_tmux():
+            self.run_worker(self._reopen_after_stop_worker, thread=True)
 
     def on_resize(self, event: tevents.Resize) -> None:
         self._apply_width(event.size.width)
@@ -1021,6 +1027,21 @@ class DeckApp(KeepAlive, App):
             result = {"ok": False, "action": "failed",
                       "message": f"the Assistant did not start; details are in {self.cfg.log_file}"}
         self.call_from_thread(self._after_assistant, result, stage_after)
+
+    def _reopen_after_stop_worker(self) -> None:
+        provider = (getattr(self.sup, "providers", None) or {}).get("claude")
+        try:
+            rows = fullrestart_mod.claude_rows(fullrestart_mod.current_rows(self.cfg), self.cfg.tmux_session)
+            live = [r.session_id for r in rows if r.session_id]
+            record = stop_mod.reopen_after_stop(self.cfg, live_ids=live, provider=provider)
+        except Exception:
+            log.exception("reopening the sessions saved by the stop failed")
+            self.call_from_thread(self._say, "after the stop: could not reopen the saved sessions; "
+                                  f"details are in {self.cfg.log_file}", "warning")
+            return
+        message, warn = stop_mod.reopen_message(record)
+        if message:
+            self.call_from_thread(self._say, message, "warning" if warn else None)
 
     def _assistant_set_starting(self, value: bool) -> None:
         self._assistant_starting = value

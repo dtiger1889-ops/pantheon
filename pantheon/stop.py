@@ -56,6 +56,10 @@ SNAPSHOT_FILE = "stop_snapshot.json"
 RESULT_FILE = "stop_result.json"
 LOG_FILE = "stop.log"
 LOCK_FILE = "stop.lock"
+REOPEN_FILE = "stop_reopen.json"
+# How new the tmux session must be for its deck to reopen a stop's sessions: the launcher opens
+# the deck right after it makes the session; a deck-only restart later is far past this.
+REOPEN_WINDOW_S = 180.0
 # Comma-separated Codex job / session ids he said yes to stopping -- never a blanket flag.
 CODEX_OK_ENV = "PANTHEON_STOP_CODEX_OK"
 OP_ENV = "PANTHEON_STOP_OP"
@@ -132,6 +136,114 @@ def read_result(cfg: config_mod.Config) -> dict:
 
 def read_snapshot(cfg: config_mod.Config) -> dict:
     return _read_json(snapshot_path(cfg))
+
+
+# ------------------------------------------------------------------ reopen on the next start
+# The first deck of a fresh tmux session after a stop reopens each saved Claude session (not the
+# Assistant: the deck brings that one back itself) on its own conversation, once per stop.
+
+def reopen_path(cfg: config_mod.Config) -> Path:
+    return Path(cfg.state_dir) / REOPEN_FILE
+
+
+def _epoch(iso: str) -> Optional[float]:
+    try:
+        return datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _mtime(path: Path) -> Optional[float]:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def session_created(cfg: config_mod.Config, run: Optional[Callable] = None) -> Optional[float]:
+    """When the base tmux session was made (epoch seconds), or None."""
+    run = run or tmuxctl.run
+    cp = run("display-message", "-p", "-t", f"={cfg.tmux_session}", "#{session_created}",
+             tmux=cfg.tools.tmux)
+    try:
+        return float((cp.stdout or "").strip()) if _ok(cp) else None
+    except ValueError:
+        return None
+
+
+def reopen_due(cfg: config_mod.Config, run: Optional[Callable] = None,
+               now: Optional[float] = None) -> list[dict]:
+    """The saved sessions to reopen now, or [] -- only when a stop finished, its op was never
+    reopened, no full restart came after it (that one reopens its own snapshot), and this tmux
+    session was made after the stop and is still new (a deck-only restart later reopens nothing)."""
+    result = read_result(cfg)
+    op = result.get("op")
+    finished = _epoch(result.get("finished_at") or "")
+    if not op or finished is None or result.get("refused") or result.get("error"):
+        return []
+    if _read_json(reopen_path(cfg)).get("op") == op:
+        return []
+    restart = _mtime(Path(cfg.state_dir) / full_mod.SNAPSHOT_FILE)
+    if restart is not None and restart > finished:
+        return []
+    created = session_created(cfg, run=run)
+    now = time.time() if now is None else now
+    if created is None or created < finished or now - created > REOPEN_WINDOW_S:
+        return []
+    return [e for e in result.get("claude") or [] if e.get("role") != "assistant" and e.get("session_id")]
+
+
+def reopen_after_stop(cfg: config_mod.Config, live_ids: Iterable[str] = (), run: Optional[Callable] = None,
+                      start: Optional[Callable] = None, provider=None,
+                      now: Optional[float] = None) -> Optional[dict]:
+    """Reopen what `reopen_due` names; the op is recorded BEFORE anything opens, so a second deck
+    never opens a duplicate. A conversation already running (`live_ids`) is left as it is.
+    Returns the record written to `state/stop_reopen.json`, or None when nothing was due."""
+    entries = reopen_due(cfg, run=run, now=now)
+    if not entries:
+        return None
+    op = read_result(cfg).get("op")
+    record = {"op": op, "started_at": _now_iso(), "resumed": [], "failed": [], "already_open": []}
+    try:
+        _write_json(reopen_path(cfg), record)
+    except OSError:
+        log.exception("could not record the reopen for stop %s; reopening nothing", op)
+        return None
+    live = set(live_ids)
+    todo = []
+    for entry in entries:
+        if entry["session_id"] in live:
+            record["already_open"].append(entry)
+        elif not entry.get("folder"):
+            record["failed"].append({**entry, "message": "no folder saved for it"})
+        else:
+            todo.append(entry)
+    resumed, failed = full_mod.reopen(cfg, {"claude": todo}, provider=provider, start=start)
+    record["resumed"] = resumed
+    record["failed"] += failed
+    record["finished_at"] = _now_iso()
+    for f in record["failed"]:
+        log.warning("after the stop, did not reopen %s in %s: %s",
+                    f.get("session_id"), f.get("folder"), f.get("message"))
+    try:
+        _write_json(reopen_path(cfg), record)
+    except OSError:
+        log.exception("could not write %s", reopen_path(cfg))
+    return record
+
+
+def reopen_message(record: Optional[dict]) -> tuple[str, bool]:
+    """(one status line for the deck, whether it is a warning)."""
+    if not record:
+        return "", False
+    resumed = record.get("resumed") or []
+    parts = [f"after the stop: {len(resumed)} session{'s' if len(resumed) != 1 else ''} "
+             f"back on their conversations"]
+    failed = record.get("failed") or []
+    if failed:
+        parts.append("did NOT reopen: " + "; ".join(
+            f"{f.get('window_name') or '?'} ({f.get('session_id')})" for f in failed))
+    return " | ".join(parts), bool(failed)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1120,7 +1232,7 @@ def summary(result: dict) -> str:
     claude = result.get("claude") or []
     if claude:
         parts.append(f"{len(claude)} Claude conversation{'s' if len(claude) != 1 else ''} saved in "
-                     f"state/stop_result.json (resume with claude --resume <id>).")
+                     f"state/stop_result.json; they reopen when Pantheon next starts.")
     no_id = result.get("no_id") or []
     if no_id:
         parts.append("Ended without a saved conversation id: " + "; ".join(no_id) + ".")

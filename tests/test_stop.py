@@ -871,6 +871,104 @@ def test_cli_wait_exit_codes_for_clean_and_unverified(tmp_path, monkeypatch, cap
     assert stop.main(["wait", "--op", "w1"]) == 0
 
 
+# --------------------------------------------------------------------------- reopen on next start
+
+_STOPPED_AT = "2026-12-18T19:01:33Z"
+_STOPPED_EPOCH = 1797620493.0   # _STOPPED_AT as epoch seconds
+
+
+def _stopped(tmp_path, claude=None, **extra):
+    cfg = _cfg(tmp_path)
+    entries = claude if claude is not None else [
+        {"session_id": "a-1", "folder": "C:/p/assistant", "window_name": "ASSISTANT", "window_index": 3,
+         "role": "assistant"},
+        {"session_id": "e-1", "folder": str(tmp_path), "window_name": "equity_pulse", "window_index": 4,
+         "role": "session"},
+    ]
+    stop._write_json(stop.result_path(cfg), {"op": "op1", "finished_at": _STOPPED_AT, "claude": entries, **extra})
+    return cfg
+
+
+def _created(epoch):
+    return lambda *a, **k: _cp(0, f"{int(epoch)}\n")
+
+
+class _Started:
+    def __init__(self, ok=True):
+        self.calls, self.ok = [], ok
+
+    def __call__(self, folder, cfg, provider, interactive, msg, options):
+        self.calls.append((folder, options))
+        return type("R", (), {"ok": self.ok, "window_index": 7, "message": "" if self.ok else "no"})()
+
+
+def test_stop_epoch_constant_matches_the_iso_time():
+    assert stop._epoch(_STOPPED_AT) == _STOPPED_EPOCH
+
+
+def test_first_deck_after_a_stop_reopens_each_saved_session_once_not_the_assistant(tmp_path):
+    cfg, start = _stopped(tmp_path), _Started()
+    run, now = _created(_STOPPED_EPOCH + 600), _STOPPED_EPOCH + 610
+    record = stop.reopen_after_stop(cfg, run=run, start=start, provider=object(), now=now)
+    assert start.calls == [(str(tmp_path), {"resume": "e-1", "window_name": "equity_pulse"})]
+    assert [e["session_id"] for e in record["resumed"]] == ["e-1"] and record["failed"] == []
+    assert stop.reopen_message(record) == ("after the stop: 1 session back on their conversations", False)
+    # a second deck (or a deck-only restart) for the same stop opens nothing
+    assert stop.reopen_after_stop(cfg, run=run, start=start, provider=object(), now=now) is None
+    assert len(start.calls) == 1
+
+
+def test_an_old_tmux_session_means_a_deck_restart_and_reopens_nothing(tmp_path):
+    cfg, start = _stopped(tmp_path), _Started()
+    run = _created(_STOPPED_EPOCH + 600)
+    assert stop.reopen_after_stop(cfg, run=run, start=start, provider=object(),
+                                  now=_STOPPED_EPOCH + 600 + stop.REOPEN_WINDOW_S + 1) is None
+    assert start.calls == [] and not stop.reopen_path(cfg).exists()
+
+
+def test_a_session_made_before_the_stop_finished_reopens_nothing(tmp_path):
+    cfg, start = _stopped(tmp_path), _Started()
+    assert stop.reopen_after_stop(cfg, run=_created(_STOPPED_EPOCH - 5), start=start, provider=object(),
+                                  now=_STOPPED_EPOCH + 5) is None
+    assert start.calls == []
+
+
+def test_a_full_restart_after_the_stop_owns_the_reopen(tmp_path):
+    cfg, start = _stopped(tmp_path), _Started()
+    snap = Path(cfg.state_dir) / full.SNAPSHOT_FILE
+    snap.write_text("{}")
+    os.utime(snap, (_STOPPED_EPOCH + 60, _STOPPED_EPOCH + 60))
+    assert stop.reopen_after_stop(cfg, run=_created(_STOPPED_EPOCH + 120), start=start, provider=object(),
+                                  now=_STOPPED_EPOCH + 130) is None
+    assert start.calls == []
+
+
+def test_a_refused_or_missing_stop_reopens_nothing(tmp_path):
+    start = _Started()
+    run, now = _created(_STOPPED_EPOCH + 600), _STOPPED_EPOCH + 610
+    assert stop.reopen_after_stop(_cfg(tmp_path), run=run, start=start, now=now) is None
+    cfg = _stopped(tmp_path, refused=True)
+    assert stop.reopen_after_stop(cfg, run=run, start=start, now=now) is None
+    assert start.calls == []
+
+
+def test_an_open_conversation_is_left_and_a_failure_is_named(tmp_path):
+    entries = [
+        {"session_id": "e-1", "folder": str(tmp_path), "window_name": "equity_pulse", "role": "session"},
+        {"session_id": "g-1", "folder": str(tmp_path), "window_name": "garden", "role": "session"},
+        {"session_id": "n-1", "folder": None, "window_name": "nofolder", "role": "session"},
+    ]
+    cfg, start = _stopped(tmp_path, claude=entries), _Started(ok=False)
+    record = stop.reopen_after_stop(cfg, live_ids=["e-1"], run=_created(_STOPPED_EPOCH + 600), start=start,
+                                    provider=object(), now=_STOPPED_EPOCH + 610)
+    assert [c[1]["resume"] for c in start.calls] == ["g-1"]
+    assert [e["session_id"] for e in record["already_open"]] == ["e-1"]
+    assert sorted(f["session_id"] for f in record["failed"]) == ["g-1", "n-1"]
+    message, warn = stop.reopen_message(record)
+    assert warn and "did NOT reopen: nofolder (n-1); garden (g-1)" in message
+    assert json.loads(stop.reopen_path(cfg).read_text())["op"] == "op1"
+
+
 def test_dry_run_ends_and_writes_nothing(tmp_path):
     rig = Rig(tmp_path, sessions=[("pantheon", ""), ("pantheon-research", "")],
               windows={"pantheon": [("@1", "DECK"), ("@2", "agent")]})
