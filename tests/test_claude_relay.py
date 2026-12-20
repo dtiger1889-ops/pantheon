@@ -95,9 +95,33 @@ def test_an_orphan_report_tail_that_never_finishes_is_dropped():
     assert f.flush(100.7) == b""
 
 
+def test_a_report_tail_is_dropped_however_late_it_comes():
+    # A bare report tail is never typed by a person, so no delay turns it into text.
+    out, _ = feed_all(b"\x1b", b"[<35;10;5M", gap=3.0)
+    assert out == b"\x1b"
+    out, _ = feed_all(b"\x1b", b"[<0;10;5Mhi", gap=3.0)
+    assert out == b"\x1bhi"
+
+
 def test_text_after_an_orphan_window_is_not_dropped():
-    out, _ = feed_all(b"\x1b", b"[<35;10;5M", gap=1.0)  # tail arrives long after: just text
-    assert out == b"\x1b[<35;10;5M"
+    out, _ = feed_all(b"\x1b", b"[hello", gap=1.5)
+    assert out == b"\x1b[hello"
+
+
+def test_a_report_in_pieces_past_every_window_never_reaches_claude():
+    for pieces, gap in (((b"\x1b", b"[", b"<35;40;12M"), 0.2),
+                        ((b"\x1b[<35;4", b"0;", b"12M"), 1.1),
+                        ((b"\x1b", b"[", b"<35;40;", b"12M"), 0.4),
+                        ((b"\x1b[<35;4", b"0;12M"), 1.2)):
+        out, _ = feed_all(*pieces, gap=gap)
+        assert out in (b"", b"\x1b"), (pieces, gap, out)
+
+
+def test_keys_after_an_abandoned_head_are_kept():
+    assert feed_all(b"\x1b[<35;4", b"M", gap=1.2)[0] == b"M"
+    out, f = feed_all(b"\x1b[<35;4", b"123", gap=1.2)
+    out += f.flush(f.deadline())  # the hold on the digits runs out: they were typed
+    assert out == b"123"
 
 
 def test_split_click_is_rejoined_whole():

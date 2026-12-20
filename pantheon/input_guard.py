@@ -32,6 +32,8 @@ PARTIAL = re.compile(r"\x1b(\[(<[\d;]*)?)?\Z")
 # head already gone (a lone Escape sent on, or a head dropped after its hold) is that head's rest.
 FULL = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]")
 FULL_PARTIAL = re.compile(r"\x1b(\[(<(\d+(;(\d+(;\d*)?)?)?)?)?)?")
+# A report whose ESC (or ESC and `[`) was lost: never typed by a person, at any delay.
+BARE = re.compile(r"(?<!\x1b)\[<\d+;\d+;\d+[Mm]|(?<![\x1b\[])<\d+;\d+;\d+[Mm]")
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 HOLD_MOUSE_SECONDS = 1.0
 ORPHAN_SECONDS = 1.0
@@ -137,7 +139,7 @@ class InputGuard:
                 continue
             j = buf.find(PASTE_START, i)
             if j >= 0:
-                out.append(buf[i:j + len(PASTE_START)])
+                out.append(BARE.sub("", buf[i:j]) + PASTE_START)
                 self.in_paste = True
                 i = j + len(PASTE_START)
                 continue
@@ -150,7 +152,7 @@ class InputGuard:
             if k >= 0:
                 cuts.append(k)
             cut = min(cuts)
-            out.append(rest[:cut])
+            out.append(BARE.sub("", rest[:cut]))
             self.held, held_at = rest[cut:], i + cut
             break
         # Each read that adds to a hold restarts its clock, as Textual's own per-character

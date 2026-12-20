@@ -24,17 +24,19 @@ import tty
 # A complete SGR mouse report, and any prefix of one that may still be arriving.
 SGR = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 PARTIAL = re.compile(rb"\x1b(\[(<(\d+(;(\d+(;\d*)?)?)?)?)?)?\Z")
-# The tail of a report whose `ESC` or `ESC [` already went through on its own, whole or begun.
-ORPHAN_TAIL = re.compile(rb"\[?<(\d+);\d+;\d+[Mm]")
-ORPHAN_PARTIAL = re.compile(rb"\[?(<(\d+(;(\d+(;\d*)?)?)?)?)?\Z")
+# A whole report and a report still arriving, matched against a head that is already gone (a
+# lone Escape sent on, or a head dropped after its hold) to tell whether what follows is its rest.
+FULL = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]")
+FULL_PARTIAL = re.compile(rb"\x1b(\[(<(\d+(;(\d+(;\d*)?)?)?)?)?)?")
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # How long a possible report prefix waits for the rest before going through as typed: a bare
 # Escape or `ESC [` may be a key (Escape interrupts Claude), so it waits briefly; `ESC [ <` is
 # almost always a mouse report, so it waits longer, but never forever.
 HOLD_KEY_SECONDS = 0.03
 HOLD_MOUSE_SECONDS = 1.0
-# After a held Escape went through alone, how long its report tail still counts as a tail.
-ORPHAN_SECONDS = 0.5
+# After a head went on alone or was dropped, how long its rest still counts as its rest; each
+# piece of that rest renews it, so a report trickling in under load is never typed.
+ORPHAN_SECONDS = 1.0
 
 
 def is_plain_motion(code: int) -> bool:
@@ -42,8 +44,14 @@ def is_plain_motion(code: int) -> bool:
     return bool(code & 32) and (code & 3) == 3 and not code & 64
 
 
+# A report whose ESC (or ESC and `[`) was lost or went on alone: `[<35;10;5M` or `<35;10;5M`
+# outside a paste is never typed by a person, at any delay, so it never reaches Claude.
+BARE = re.compile(rb"(?<!\x1b)\[<\d+;\d+;\d+[Mm]|(?<![\x1b\[])<\d+;\d+;\d+[Mm]")
+
+
 def drop_motion(segment: bytes) -> bytes:
-    return SGR.sub(lambda m: b"" if is_plain_motion(int(m.group(1))) else m.group(0), segment)
+    segment = SGR.sub(lambda m: b"" if is_plain_motion(int(m.group(1))) else m.group(0), segment)
+    return BARE.sub(b"", segment)
 
 
 def marker_prefix_at_end(buf: bytes, marker: bytes) -> int:
@@ -64,6 +72,10 @@ class InputFilter:
         self.held_since = 0.0
         self.in_paste = False
         self.orphan_until = 0.0
+        self.orphan_head = b""  # the part of a report already gone, while its rest may follow
+
+    def open_orphan(self, head: bytes, now: float) -> None:
+        self.orphan_head, self.orphan_until = head, now + ORPHAN_SECONDS
 
     def deadline(self):
         if not self.held:
@@ -77,9 +89,19 @@ class InputFilter:
         """The hold ran out: send what was held as typed, except a report head (`ESC [ <`, or a
         `<` tail after a lone Escape), which typed text never is: that is dropped."""
         out, self.held = self.held, b""
-        self.orphan_until = now + ORPHAN_SECONDS if out in (b"\x1b", b"\x1b[") else 0.0
-        if out.startswith(b"\x1b[<") or (not out.startswith(b"\x1b") and b"<" in out):
+        if not out.startswith(b"\x1b"):
+            # The rest of a gone head stopped arriving: a fragment holding `<` or `;` is a
+            # report's, dropped (its own rest still watched for); digits or `[` alone were typed.
+            if b"<" in out or b";" in out:
+                self.open_orphan(self.orphan_head + out, now)
+                return b""
+            self.orphan_head, self.orphan_until = b"", 0.0
+            return out
+        if out.startswith(b"\x1b[<"):
+            self.open_orphan(out, now)
             return b""
+        if out in (b"\x1b", b"\x1b["):
+            self.open_orphan(out, now)
         return out
 
     def feed(self, data: bytes, now: float) -> bytes:
@@ -87,13 +109,18 @@ class InputFilter:
         buf = old + data
         self.held = b""
         if now < self.orphan_until and not self.in_paste:
-            m = ORPHAN_TAIL.match(buf)
-            if m and is_plain_motion(int(m.group(1))):
-                buf, old = buf[m.end():], b""
-            elif buf and ORPHAN_PARTIAL.match(buf):
-                self.held = buf  # the tail is still coming; its deadline is the orphan window
+            head = self.orphan_head
+            joined = head + buf
+            m = FULL.match(joined)
+            if m and m.end() > len(head):
+                # The rest of a report whose head Claude never got whole: typed, it is junk.
+                buf, old = buf[m.end() - len(head):], b""
+            elif buf and FULL_PARTIAL.fullmatch(joined):
+                self.held = buf  # still coming; each piece renews the window
+                self.held_since = now
+                self.orphan_until = now + ORPHAN_SECONDS
                 return b""
-        self.orphan_until = 0.0
+        self.orphan_head, self.orphan_until = b"", 0.0
         out = bytearray()
         i = 0
         held_at = -1
@@ -128,8 +155,9 @@ class InputFilter:
             out += drop_motion(rest[:cut])
             self.held, held_at = rest[cut:], i + cut
             break
-        # A hold that is the same sequence still arriving keeps its clock; a new one starts now.
-        if self.held and not (old and held_at == 0):
+        # Each read that adds to a hold restarts its clock, so a sequence split across reads
+        # under load is not cut short.
+        if self.held and (data or not old):
             self.held_since = now
         return bytes(out)
 
