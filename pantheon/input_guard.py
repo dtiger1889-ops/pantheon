@@ -36,7 +36,9 @@ FULL_PARTIAL = re.compile(r"\x1b(\[(<(\d+(;(\d+(;\d*)?)?)?)?)?)?")
 BARE = re.compile(r"(?<!\x1b)\[<\d+;\d+;\d+[Mm]|(?<![\x1b\[])<\d+;\d+;\d+[Mm]")
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 HOLD_MOUSE_SECONDS = 1.0
-ORPHAN_SECONDS = 1.0
+# How long a head already gone is remembered while nothing of its rest has come; once its rest
+# has begun, it is held, however long, until a character arrives that cannot continue it.
+ORPHAN_SECONDS = 10.0
 
 
 def _marker_prefix_at_end(buf: str, marker: str) -> int:
@@ -74,52 +76,45 @@ class InputGuard:
         self.orphan_head, self.orphan_until = "", 0.0
 
     def deadline(self) -> Optional[float]:
+        """When the hold runs out, or None while it waits for the next character however long:
+        the rest of a gone head, a paste-end marker inside a paste, or a long paste-start prefix."""
         if not self.held:
             return None
-        if not self.held.startswith("\x1b"):
-            return self.orphan_until
-        wait = HOLD_MOUSE_SECONDS if self.held.startswith("\x1b[<") else self.key_seconds
+        if self.in_paste or not self.held.startswith("\x1b"):
+            return None
+        if len(self.held) >= 4 and PASTE_START.startswith(self.held):
+            return None
+        wait = HOLD_MOUSE_SECONDS if self.held.startswith("\x1b[") else self.key_seconds
         return self.held_since + wait
 
     def expire(self, now: float) -> tuple[str, bool]:
         """The hold ran out. Returns (text to pass on, whether it is a lone Escape that Textual
-        should read as the Escape key now)."""
+        should read as the Escape key now). `ESC [` or a report head is dropped, never typed,
+        and its rest is still recognised when it comes."""
         held, self.held = self.held, ""
-        if not held.startswith("\x1b"):
-            # The rest of a gone head stopped arriving. A report fragment is dropped and its own
-            # rest still watched for; anything else (digits, a bare `[`) was typed and goes on.
-            if self.is_report_fragment(held):
-                self._open_orphan(self.orphan_head + held, now)
-                return "", False
-            self._close_orphan()
-            return held, False
-        if held.startswith("\x1b[<"):
-            # Dropped; its rest may still come, and must not be typed either.
+        if held.startswith("\x1b["):
             self._open_orphan(held, now)
             return "", False
-        if held in ("\x1b", "\x1b["):
-            # `ESC [` with nothing after it for the escape delay is a report's head far more
-            # often than Escape then `[`; only the Escape goes on.
+        if held == "\x1b":
             self._open_orphan(held, now)
             return "\x1b", True
-        return held, False  # a paste marker that never finished: Textual decides
+        return held, False
 
     def feed(self, data: str, now: float) -> str:
         old = self.held
         buf = old + data
         self.held = ""
-        if now < self.orphan_until and not self.in_paste:
+        if self.orphan_head and not self.in_paste and (old or now < self.orphan_until):
             head = self.orphan_head
             joined = head + buf
             m = FULL.match(joined)
             if m and m.end() > len(head):
                 buf, old = buf[m.end() - len(head):], ""
             elif buf and FULL_PARTIAL.fullmatch(joined):
-                # Still arriving: hold it, and each piece renews the window.
-                self.held = buf
-                self.held_since = now
-                self.orphan_until = now + ORPHAN_SECONDS
+                self.held = buf  # its rest is still coming: wait for the next character
                 return ""
+            elif old and self.is_report_fragment(old):
+                buf, old = buf[len(old):], ""  # a broken report's rest, then a key: drop the rest
         self._close_orphan()
         out: list[str] = []
         i = 0

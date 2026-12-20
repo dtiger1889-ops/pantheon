@@ -64,11 +64,17 @@ def test_motion_split_anywhere_close_together_is_dropped(cut):
     assert out == b"" and f.held == b""
 
 
-@pytest.mark.parametrize("cut", [1, 2])
-def test_motion_split_after_escape_with_a_long_gap_still_types_nothing(cut):
-    # The Escape goes through alone; the report tail after the gap must not.
-    out, _ = feed_all(MOTION[:cut], MOTION[cut:], gap=0.1)
-    assert out == MOTION[:cut]
+def test_motion_split_after_escape_with_a_long_gap_still_types_nothing():
+    # The Escape goes through alone (it may be the Escape key); the report tail must not.
+    out, _ = feed_all(MOTION[:1], MOTION[1:], gap=0.1)
+    assert out == b"\x1b"
+
+
+def test_escape_bracket_never_reaches_claude_as_escape():
+    # Audit (Astra) finding 6: `ESC [` waits like a report head, and is dropped, never sent.
+    assert feed_all(MOTION[:2], MOTION[2:], gap=0.1)[0] == b""
+    out, f = feed_all(b"\x1b[", b"<35;1;1M", gap=1.5)
+    assert out == b"" and f.held == b""
 
 
 @pytest.mark.parametrize("cut", range(3, len(MOTION)))
@@ -92,7 +98,48 @@ def test_an_orphan_report_tail_that_never_finishes_is_dropped():
     assert f.feed(b"\x1b", 100.0) == b""
     assert f.flush(100.1) == b"\x1b"
     assert f.feed(b"[<35;1", 100.2) == b""
-    assert f.flush(100.7) == b""
+    assert f.deadline() is None  # waits for its next byte, however long
+    assert f.feed(b"x", 130.0) == b"x"  # a key ends it: the broken rest is dropped, the key kept
+
+
+def test_a_dropped_heads_rest_is_dropped_however_late_and_split():
+    # Audit (Astra) findings 1-3: no time limit once the rest has begun.
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b[<35;4", 0.0) == b""
+    assert f.flush(1.0) == b""
+    assert f.feed(b"0", 1.2) == b""
+    assert f.deadline() is None
+    assert f.feed(b";12M", 30.0) == b""
+    assert f.feed(b"\x1b[<35;4", 40.0) == b""
+    assert f.flush(41.0) == b""
+    assert f.feed(b"0;12M", 43.0) == b""  # first piece 2 s after the drop
+    assert f.feed(b"ok", 44.0) == b"ok"
+
+
+def test_a_head_forgotten_after_its_window_lets_keys_through():
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b[<35;40;12", 0.0) == b""
+    assert f.flush(1.0) == b""
+    assert f.feed(b"M", 1.0 + relay.ORPHAN_SECONDS + 1) == b"M"
+
+
+def test_paste_markers_split_with_a_long_gap_keep_the_paste_whole():
+    # Audit (Astra) finding 5.
+    out, f = feed_all(b"\x1b[200~x\x1b[20", b"1~", gap=0.3)
+    assert out == b"\x1b[200~x\x1b[201~" and not f.in_paste
+    out, f = feed_all(b"\x1b[20", b"0~<1;2;3M\x1b[201~", gap=0.3)
+    assert out == b"\x1b[200~<1;2;3M\x1b[201~"
+
+
+def test_output_any_motion_request_becomes_button_motion():
+    o = relay.OutputFilter()
+    assert o.feed(b"hi\x1b[?1003h\x1b[?1006h") == b"hi\x1b[?1002h\x1b[?1006h"
+    assert o.feed(b"\x1b[?1000;1003;1006h") == b"\x1b[?1000;1002;1006h"
+    assert o.feed(b"x\x1b[?10") == b"x"
+    assert o.feed(b"03h y") == b"\x1b[?1002h y"
+    assert o.feed(b"\x1b[?1003l") == b"\x1b[?1002l"
+    assert o.feed(b"end\x1b") == b"end"
+    assert o.flush() == b"\x1b"
 
 
 def test_a_report_tail_is_dropped_however_late_it_comes():

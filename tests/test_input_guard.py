@@ -124,10 +124,27 @@ def test_the_rest_of_a_head_dropped_after_a_long_stall_is_not_typed(clock):
     assert typed(evs) == ""
 
 
+def test_a_dropped_heads_rest_is_dropped_however_late_and_split(clock):
+    # Audit (Astra) findings 1-3: no time limit once the rest has begun.
+    for pieces, gap in ((["\x1b[<35;4", "0;12M"], 3.0), (["\x1b[<35;4", "0", ";12M"], 1.2),
+                        (["\x1b", "[", "<35;40;", "12M"], 2.0)):
+        evs = run(GuardedXTermParser(), clock, pieces, gap)
+        assert typed(evs) == "", pieces
+
+
+def test_paste_end_split_with_a_long_gap_ends_the_paste(clock):
+    # Audit (Astra) finding 5.
+    p = GuardedXTermParser()
+    evs = run(p, clock, ["\x1b[200~x\x1b[20", "1~"], gap=0.3)
+    assert [e.text for e in evs if isinstance(e, events.Paste)] == ["x"]
+    assert not p._guard.in_paste
+
+
 def test_keys_typed_after_an_abandoned_head_are_kept(clock):
     # Re-read finding 2: only a real continuation of the dropped head is dropped.
     assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "M"], gap=1.2)) == "M"
-    assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "123"], gap=1.2)) == "123"
+    # Digits could still be the report's rest, so they show once the next key rules that out.
+    assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "123", "x"], gap=1.2)) == "123x"
     p = GuardedXTermParser()
     evs = list(p.feed("\x1b[<35;4"))
     clock.t += 1.2
@@ -163,7 +180,8 @@ def test_every_textual_entry_point_installs_the_guard():
         body = src[src.index("def main"):]
         live = [ln.split("#")[0] for ln in body.splitlines()]
         code = "\n".join(live)
-        at = code.find("input_guard.install()")
+        # Astra finding 9: at main()'s own indentation, so no `if` can skip it.
+        at = code.find("\n    input_guard.install()")
         run_at = re.search(r"\)\.run\(\)|app\.run\(\)", code)
         if at < 0 or not run_at or at > run_at.start():
             missing.append(str(path.relative_to(root)))
