@@ -37,13 +37,15 @@ PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # (it interrupts Claude), so it waits briefly; `ESC [` or `ESC [ <` waits longer, then is dropped.
 HOLD_KEY_SECONDS = 0.03
 HOLD_MOUSE_SECONDS = 1.0
-# How long a head already gone (an Escape sent on, or a head dropped) is remembered while
-# nothing of its rest has come; once its rest has begun, the rest is held, however long, until
-# a byte arrives that cannot continue it.
-ORPHAN_SECONDS = 10.0
-# Claude's mode-set requests, and one cut short at the end of an output read.
+# A head already gone (an Escape sent on, or a head dropped) is remembered until the next input
+# decides: its rest is dropped, a byte that cannot continue it ends the memory. No time limit,
+# so a rest delayed by any stall is still recognised.
+ORPHAN_SECONDS = float("inf")
+# Claude's mode-set requests (7-bit CSI; 8-bit CSI is left alone, since 0x9b is also a UTF-8
+# continuation byte), and one cut short at the end of an output read.
 MODE_SET = re.compile(rb"\x1b\[\?([\d;]+)([hl])")
 MODE_PARTIAL = re.compile(rb"\x1b(\[(\?[\d;]*)?)?\Z")
+MODE_CARRY_MAX = 64
 
 
 def is_plain_motion(code: int) -> bool:
@@ -71,14 +73,15 @@ def marker_prefix_at_end(buf: bytes, marker: bytes) -> int:
 
 
 def _button_mode_only(m) -> bytes:
-    params = [b"1002" if p == b"1003" else p for p in m.group(1).split(b";")]
+    params = [b"1002" if p.lstrip(b"0") == b"1003" else p for p in m.group(1).split(b";")]
     return b"\x1b[?" + b";".join(params) + m.group(2)
 
 
 class OutputFilter:
     """Output from Claude in, output for tmux out: mode 1003 (any motion) becomes 1002 (motion
-    only with a button held). A mode-set cut at the end of a read waits for the next read, or
-    for `flush` when no more output comes."""
+    only with a button held). A mode-set cut at the end of a read waits for the next read,
+    however long (sending its first half on its own would let tmux see `?1003h` once the rest
+    came); `flush` runs only when Claude has ended."""
 
     def __init__(self):
         self.carry = b""
@@ -86,7 +89,7 @@ class OutputFilter:
     def feed(self, data: bytes) -> bytes:
         buf = self.carry + data
         tail = MODE_PARTIAL.search(buf)
-        cut = tail.start() if tail and len(buf) - tail.start() <= 32 else len(buf)
+        cut = tail.start() if tail and len(buf) - tail.start() <= MODE_CARRY_MAX else len(buf)
         self.carry = buf[cut:]
         return MODE_SET.sub(_button_mode_only, buf[:cut])
 
@@ -113,7 +116,7 @@ class InputFilter:
             return None
         if self.in_paste or not self.held.startswith(b"\x1b"):
             return None
-        if len(self.held) >= 4 and PASTE_START.startswith(self.held):
+        if len(self.held) >= 3 and PASTE_START.startswith(self.held):
             return None
         wait = HOLD_MOUSE_SECONDS if self.held.startswith(b"\x1b[") else HOLD_KEY_SECONDS
         return self.held_since + wait
@@ -143,8 +146,10 @@ class InputFilter:
             elif buf and FULL_PARTIAL.fullmatch(joined):
                 self.held = buf  # its rest is still coming: wait for the next byte
                 return b""
-            elif old and (b"<" in old or b";" in old):
+            elif old and b"<" in old:
                 buf, old = buf[len(old):], b""  # a broken report's rest, then a key: drop the rest
+            # Held digits and `;` with no `<` go on with the key that ruled the report out: a
+            # report's rest is never followed by a key, so they were typed.
         self.orphan_head, self.orphan_until = b"", 0.0
         out = bytearray()
         i = 0
@@ -235,8 +240,9 @@ def end_child(pid: int, status=None) -> int:
     return 128 + signal.SIGKILL
 
 
-def drain_output(master: int, stdout: int) -> None:
-    """Forward final output without waiting for helpers that still hold the pty open."""
+def drain_output(master: int, stdout: int, out_flt=None) -> None:
+    """Forward final output (through the output filter) without waiting for helpers that still
+    hold the pty open."""
     end = time.monotonic() + 0.2
     while True:
         remaining = end - time.monotonic()
@@ -250,7 +256,7 @@ def drain_output(master: int, stdout: int) -> None:
             raise
         if not data:
             return
-        write_all(stdout, data)
+        write_all(stdout, out_flt.feed(data) if out_flt else data)
 
 
 def main(argv: list) -> int:
@@ -292,8 +298,7 @@ def main(argv: list) -> int:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 child_status = status
-                write_all(stdout, out_flt.flush())
-                drain_output(master, stdout)
+                drain_output(master, stdout, out_flt)
                 break
             deadline = flt.deadline()
             timeout = 0.5 if deadline is None else min(0.5, max(0.0, deadline - time.monotonic()))
@@ -331,14 +336,16 @@ def main(argv: list) -> int:
                 if not data:
                     break
                 write_all(stdout, out_flt.feed(data))
-            elif out_flt.carry:
-                write_all(stdout, out_flt.flush())  # no more output came: send the cut-off tail
     except Stopped as e:
         stopped_by = e.signum
     finally:
         # Cleanup runs whatever ended the loop; a second hangup or TERM must not cut it short.
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
+        try:
+            write_all(stdout, out_flt.flush())  # Claude has ended: its last cut-off bytes
+        except OSError:
+            pass
         try:
             termios.tcsetattr(stdin, termios.TCSAFLUSH, saved)
         except (OSError, termios.error):

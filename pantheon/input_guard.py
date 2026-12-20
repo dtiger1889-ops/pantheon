@@ -36,9 +36,9 @@ FULL_PARTIAL = re.compile(r"\x1b(\[(<(\d+(;(\d+(;\d*)?)?)?)?)?)?")
 BARE = re.compile(r"(?<!\x1b)\[<\d+;\d+;\d+[Mm]|(?<![\x1b\[])<\d+;\d+;\d+[Mm]")
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
 HOLD_MOUSE_SECONDS = 1.0
-# How long a head already gone is remembered while nothing of its rest has come; once its rest
-# has begun, it is held, however long, until a character arrives that cannot continue it.
-ORPHAN_SECONDS = 10.0
+# A head already gone is remembered until the next input decides (its rest is dropped; a
+# character that cannot continue it ends the memory). No time limit, so any stall is covered.
+ORPHAN_SECONDS = float("inf")
 
 
 def _marker_prefix_at_end(buf: str, marker: str) -> int:
@@ -64,10 +64,10 @@ class InputGuard:
     @staticmethod
     def is_report_fragment(held: str) -> bool:
         """A hold that is part of a mouse report, never typed text: an `ESC [ <` head, or a
-        rest holding `<` or `;`. A rest of digits alone may be typed digits, so it goes on."""
+        rest holding `<`. Digits and `;` alone may be typed, so they go on."""
         if held.startswith("\x1b"):
             return held.startswith("\x1b[<")
-        return "<" in held or ";" in held
+        return "<" in held
 
     def _open_orphan(self, head: str, now: float) -> None:
         self.orphan_head, self.orphan_until = head, now + ORPHAN_SECONDS
@@ -82,7 +82,7 @@ class InputGuard:
             return None
         if self.in_paste or not self.held.startswith("\x1b"):
             return None
-        if len(self.held) >= 4 and PASTE_START.startswith(self.held):
+        if len(self.held) >= 3 and PASTE_START.startswith(self.held):
             return None
         wait = HOLD_MOUSE_SECONDS if self.held.startswith("\x1b[") else self.key_seconds
         return self.held_since + wait

@@ -145,6 +145,8 @@ def test_keys_typed_after_an_abandoned_head_are_kept(clock):
     assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "M"], gap=1.2)) == "M"
     # Digits could still be the report's rest, so they show once the next key rules that out.
     assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "123", "x"], gap=1.2)) == "123x"
+    assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "123", ";", "x"], gap=1.2)) == "123;x"
+    assert typed(run(GuardedXTermParser(), clock, ["\x1b[<35;4", "0;12M"], gap=12.0)) == ""
     p = GuardedXTermParser()
     evs = list(p.feed("\x1b[<35;4"))
     clock.t += 1.2
@@ -181,7 +183,9 @@ def test_every_textual_entry_point_installs_the_guard():
         live = [ln.split("#")[0] for ln in body.splitlines()]
         code = "\n".join(live)
         # Astra finding 9: at main()'s own indentation, so no `if` can skip it.
-        at = code.find("\n    input_guard.install()")
+        # Re-read finding 10: the whole statement, nothing else on its line.
+        hit = re.search(r"\n    input_guard\.install\(\)[ \t]*\n", code)
+        at = hit.start() if hit else -1
         run_at = re.search(r"\)\.run\(\)|app\.run\(\)", code)
         if at < 0 or not run_at or at > run_at.start():
             missing.append(str(path.relative_to(root)))

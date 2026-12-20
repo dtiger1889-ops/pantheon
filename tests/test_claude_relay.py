@@ -116,25 +116,47 @@ def test_a_dropped_heads_rest_is_dropped_however_late_and_split():
     assert f.feed(b"ok", 44.0) == b"ok"
 
 
-def test_a_head_forgotten_after_its_window_lets_keys_through():
+def test_a_dropped_head_is_forgotten_by_the_first_key_that_cannot_continue_it():
     f = relay.InputFilter()
     assert f.feed(b"\x1b[<35;40;12", 0.0) == b""
     assert f.flush(1.0) == b""
-    assert f.feed(b"M", 1.0 + relay.ORPHAN_SECONDS + 1) == b"M"
+    assert f.feed(b"x", 500.0) == b"x"  # any delay: the next input decides
+    assert f.feed(b"M", 501.0) == b"M"
+
+
+def test_a_dropped_heads_rest_after_any_stall_is_dropped():
+    # Astra re-read finding 2: a rest arriving after a very long stall.
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b[<35;4", 0.0) == b""
+    assert f.flush(1.0) == b""
+    assert f.feed(b"0;12M", 12.0) == b""
 
 
 def test_paste_markers_split_with_a_long_gap_keep_the_paste_whole():
-    # Audit (Astra) finding 5.
+    # Audit (Astra) finding 5 and re-read finding 5 (opener split after ESC [ 2).
     out, f = feed_all(b"\x1b[200~x\x1b[20", b"1~", gap=0.3)
     assert out == b"\x1b[200~x\x1b[201~" and not f.in_paste
-    out, f = feed_all(b"\x1b[20", b"0~<1;2;3M\x1b[201~", gap=0.3)
-    assert out == b"\x1b[200~<1;2;3M\x1b[201~"
+    for cut in (3, 4, 5):
+        out, f = feed_all(b"\x1b[200~"[:cut], b"\x1b[200~"[cut:] + b"<1;2;3M\x1b[201~", gap=1.5)
+        assert out == b"\x1b[200~<1;2;3M\x1b[201~", cut
+
+
+def test_output_carry_is_never_sent_half_when_idle():
+    # Astra re-read findings 1 and 3: a cut `ESC[?10` waits for `03h`, however long.
+    o = relay.OutputFilter()
+    assert o.feed(b"x\x1b[?10") == b"x"
+    assert o.carry == b"\x1b[?10"
+    assert o.feed(b"03h") == b"\x1b[?1002h"
+    long = b"\x1b[?1000;1002;1005;1015;1004;1006;1003"
+    assert o.feed(long) == b""
+    assert o.feed(b"h") == b"\x1b[?1000;1002;1005;1015;1004;1006;1002h"
 
 
 def test_output_any_motion_request_becomes_button_motion():
     o = relay.OutputFilter()
     assert o.feed(b"hi\x1b[?1003h\x1b[?1006h") == b"hi\x1b[?1002h\x1b[?1006h"
     assert o.feed(b"\x1b[?1000;1003;1006h") == b"\x1b[?1000;1002;1006h"
+    assert o.feed(b"\x1b[?01003h") == b"\x1b[?1002h"
     assert o.feed(b"x\x1b[?10") == b"x"
     assert o.feed(b"03h y") == b"\x1b[?1002h y"
     assert o.feed(b"\x1b[?1003l") == b"\x1b[?1002l"
@@ -160,15 +182,16 @@ def test_a_report_in_pieces_past_every_window_never_reaches_claude():
                         ((b"\x1b[<35;4", b"0;", b"12M"), 1.1),
                         ((b"\x1b", b"[", b"<35;40;", b"12M"), 0.4),
                         ((b"\x1b[<35;4", b"0;12M"), 1.2)):
-        out, _ = feed_all(*pieces, gap=gap)
+        out, f = feed_all(*pieces, gap=gap)
         assert out in (b"", b"\x1b"), (pieces, gap, out)
+        assert f.held == b"", (pieces, f.held)  # nothing kept back to leak later
 
 
 def test_keys_after_an_abandoned_head_are_kept():
     assert feed_all(b"\x1b[<35;4", b"M", gap=1.2)[0] == b"M"
-    out, f = feed_all(b"\x1b[<35;4", b"123", gap=1.2)
-    out += f.flush(f.deadline())  # the hold on the digits runs out: they were typed
-    assert out == b"123"
+    # Astra re-read findings 6 and 9: digits and `;` show with the key that rules a report out.
+    assert feed_all(b"\x1b[<35;4", b"123", b"x", gap=1.2)[0] == b"123x"
+    assert feed_all(b"\x1b[<35;4", b"123", b";", b"x", gap=1.2)[0] == b"123;x"
 
 
 def test_split_click_is_rejoined_whole():
