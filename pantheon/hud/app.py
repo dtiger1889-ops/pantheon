@@ -1255,6 +1255,8 @@ class HudApp(App):
 
 
 def main() -> int:
+    from pantheon import input_guard
+    input_guard.install()  # split mouse reports must not type into text boxes
     cfg = config.load()
     config.ensure_state_dirs(cfg)
     logging.basicConfig(

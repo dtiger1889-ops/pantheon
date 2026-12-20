@@ -465,6 +465,8 @@ class AppearanceApp(App):
 
 
 def main() -> int:
+    from pantheon import input_guard
+    input_guard.install()  # split mouse reports must not type into text boxes
     cfg = config_mod.load()
     AppearanceApp(cfg).run()
     return 0

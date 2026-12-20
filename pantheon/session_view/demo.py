@@ -142,6 +142,8 @@ def main(argv=None) -> int:
         render()
         print(f"wrote {RENDER_PATH}")
         return 0
+    from pantheon import input_guard
+    input_guard.install()  # split mouse reports must not type into text boxes
     TileDemo().run()
     return 0
 

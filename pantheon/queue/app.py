@@ -131,6 +131,8 @@ class QueueApp(App):
 
 
 def main() -> int:
+    from pantheon import input_guard
+    input_guard.install()  # split mouse reports must not type into text boxes
     cfg = config.load()
     app = QueueApp(cfg)
     if not Path(cfg.sprints_dir).is_dir():

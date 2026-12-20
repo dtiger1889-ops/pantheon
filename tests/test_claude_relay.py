@@ -77,12 +77,22 @@ def test_motion_split_after_the_mouse_prefix_waits_out_a_long_gap(cut):
     assert out == b""
 
 
-def test_a_held_mouse_prefix_is_released_when_nothing_follows():
-    # A held prefix is never kept forever.
+def test_a_held_mouse_prefix_is_dropped_when_nothing_follows():
+    # A held prefix is never kept forever, and a report head is never typed into the prompt.
     f = relay.InputFilter()
     assert f.feed(b"\x1b[<35;10;5", 100.0) == b""
     assert f.deadline() == 100.0 + relay.HOLD_MOUSE_SECONDS
-    assert f.flush(101.5) == b"\x1b[<35;10;5"
+    assert f.flush(101.5) == b""
+    assert f.held == b""
+    assert f.feed(b"hi", 101.6) == b"hi"
+
+
+def test_an_orphan_report_tail_that_never_finishes_is_dropped():
+    f = relay.InputFilter()
+    assert f.feed(b"\x1b", 100.0) == b""
+    assert f.flush(100.1) == b"\x1b"
+    assert f.feed(b"[<35;1", 100.2) == b""
+    assert f.flush(100.7) == b""
 
 
 def test_text_after_an_orphan_window_is_not_dropped():

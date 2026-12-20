@@ -74,9 +74,12 @@ class InputFilter:
         return self.held_since + wait
 
     def flush(self, now: float) -> bytes:
-        """The hold ran out: send what was held as typed."""
+        """The hold ran out: send what was held as typed, except a report head (`ESC [ <`, or a
+        `<` tail after a lone Escape), which typed text never is: that is dropped."""
         out, self.held = self.held, b""
         self.orphan_until = now + ORPHAN_SECONDS if out in (b"\x1b", b"\x1b[") else 0.0
+        if out.startswith(b"\x1b[<") or (not out.startswith(b"\x1b") and b"<" in out):
+            return b""
         return out
 
     def feed(self, data: bytes, now: float) -> bytes:

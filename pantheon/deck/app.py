@@ -1362,6 +1362,8 @@ class DeckApp(KeepAlive, App):
 
 
 def main() -> int:
+    from pantheon import input_guard
+    input_guard.install()  # split mouse reports must not type into text boxes
     cfg = config_mod.load()
     try:
         config_mod.ensure_state_dirs(cfg)
