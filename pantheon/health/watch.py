@@ -1040,8 +1040,15 @@ class Watcher:
 
     def end_server(self, server: dict) -> None:
         """`taskkill //F //T //PID <winpid>`: the whole tree goes (doubled slashes stop MSYS2
-        rewriting the flags). Without a known Windows pid, the MSYS2 pid gets SIGKILL instead."""
+        rewriting the flags). Without a known Windows pid, the MSYS2 pid gets SIGKILL instead.
+
+        The pids are saved ones: when the server died in the meantime Windows may have given its
+        number to an unrelated program, so nothing is ended unless `/proc/<msys pid>/winpid`
+        still reads the saved Windows pid."""
         winpid, msys_pid = server.get("winpid"), server.get("msys_pid")
+        if winpid and sample_mod.winpid_of(msys_pid, self.proc_root) != winpid:
+            log.warning("the saved server (msys %s, windows %s) is gone; nothing to end", msys_pid, winpid)
+            return
         if winpid:
             exe = TASKKILL if os.path.exists(TASKKILL) else "taskkill"
             try:

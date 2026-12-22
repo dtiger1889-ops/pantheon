@@ -259,6 +259,27 @@ def discover_models(claude_home: str | Path, codex_home: str | Path,
     return dict(_FOUND)
 
 
+def newest_for_start(value: Optional[str], claude_home: str | Path) -> str:
+    """The model id to start Claude on. A bare family word (`opus`, `opus[1m]`) becomes the newest
+    version of that family this machine knows, read at every start from the list Claude Code keeps
+    itself (`additionalModelCostsCache` in `~/.claude.json`), so a new release is picked up with no
+    edit here. The word is never handed to Claude Code as it is: its own `opus` can still mean the
+    version before. Anything else comes back unchanged."""
+    text = str(value or "").strip()
+    low = text.lower()
+    word = low.replace("[1m]", "")
+    ids = set(all_values("claude"))
+    for path in (Path(claude_home).parent / ".claude.json", Path(claude_home) / ".claude.json"):
+        known = _read_json(path).get("additionalModelCostsCache")
+        if isinstance(known, dict):
+            ids.update(str(k) for k in known)
+    versions = [c for c in (_parse_new(i, "claude") for i in ids)
+                if c and not c.note and c.family.lower() == word and _vkey(c)]
+    if not versions:
+        return text
+    return max(versions, key=_vkey).value + ("[1m]" if "[1m]" in low else "")
+
+
 def all_values(provider: str) -> list[str]:
     return [m.value for m in catalogue(provider)[1]]
 

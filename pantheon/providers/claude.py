@@ -14,6 +14,7 @@ from typing import Callable, Optional
 
 from .. import config as config_mod
 from .. import dialogs as dialogs_mod
+from .. import model_picker
 from .. import tmuxctl
 from ..dispatch import briefing as briefing_mod
 from ..dispatch import sessions as sessions_mod
@@ -373,6 +374,9 @@ class ClaudeProvider:
             watch = TranscriptWatch(transcript_folder(getattr(self.cfg, "claude_home", ""), project_dir))
         info["watch"] = watch
         resumed = bool(options.get("resume"))
+        if options.get("start_model"):
+            options["start_model"] = model_picker.newest_for_start(
+                options["start_model"], getattr(self.cfg, "claude_home", "") or "")
         # A tmux login shell lands in HOME and ignores -c: cd explicitly.
         tmuxctl.send_text(target, f'cd "{project_dir}"', tmux=tmux)
         tmuxctl.send_text(target, claude_command(self.cfg.tools.claude, options) + exit_suffix(),

@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from pantheon import stop
+
 ROOT = Path(__file__).resolve().parents[1]
 TMUX = "/usr/bin/tmux"
 
@@ -92,6 +94,18 @@ def _wait(predicate, seconds: float) -> bool:
     return predicate()
 
 
+def terminate_server(server: dict, proc_root: Path = Path("/proc"), run=subprocess.run) -> bool:
+    """End the private server the abrupt way: TerminateProcess, no hang-up on the pty. The Windows
+    pid is a saved one, so it is ended only while the server's MSYS2 pid still maps to it: once the
+    server is gone, Windows may have given the number to an unrelated program."""
+    if not stop.is_alive(server, proc_root):
+        return False
+    # `//F`, not `/F`: MSYS2 rewrites a bare `/F` argument for a native program into the path `F:/`.
+    run(["taskkill", "//F", "//PID", str(server["winpid"])], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=30)
+    return True
+
+
 def test_a_redrawing_app_leaves_after_its_server_is_terminated(tmp_path):
     socket = f"pantheon-test-orphan-{os.getpid()}"
     mark = tmp_path / "app.pid"
@@ -108,12 +122,9 @@ def test_a_redrawing_app_leaves_after_its_server_is_terminated(tmp_path):
         app_pid = int(mark.read_text())
         server = int(subprocess.run([*tmux, "display", "-p", "#{pid}"], env=env,
                                     capture_output=True, text=True, timeout=10).stdout)
-        winpid = Path(f"/proc/{server}/winpid").read_text().strip()
+        winpid = int(Path(f"/proc/{server}/winpid").read_text())
         time.sleep(2)                                   # let it redraw for a while first
-        # The abrupt way: TerminateProcess on the server, no hang-up on the pty. `//F`, not `/F`:
-        # MSYS2 rewrites a bare `/F` argument for a native program into the path `F:/`.
-        subprocess.run(["taskkill", "//F", "//PID", winpid], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=30)
+        assert terminate_server({"msys_pid": server, "winpid": winpid}), "the server died early"
         assert _wait(lambda: not _alive(server), 15), "the private server did not go away"
         # Interval 1 s, two misses: gone within a few seconds; 20 s is slack for a busy box.
         assert _wait(lambda: not _alive(app_pid), 20), (

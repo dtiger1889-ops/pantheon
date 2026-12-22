@@ -494,6 +494,18 @@ def test_the_restart_goes_ahead_when_the_capture_failed_and_the_alert_says_so(tm
     assert rig.toasts[0][1].endswith("The capture failed.")
 
 
+@pytest.mark.parametrize("now_reads", [None, "4242"])
+def test_a_server_that_is_gone_is_never_ended_by_its_old_windows_pid(tmp_path, now_reads):
+    """The server died before the kill; its saved Windows pid may belong to another program."""
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    rig.w.cycle()                                # healthy: saves msys 77 / windows 9001
+    winpid = tmp_path / "proc" / "77" / "winpid"
+    winpid.unlink() if now_reads is None else winpid.write_text(now_reads)
+    _freeze(rig)
+    assert _kills(rig) == []
+    assert len(rig.restarts) == 1                # the restart still goes ahead
+
+
 def test_each_capture_item_is_bounded_and_the_total_is_capped(tmp_path):
     rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4, capture_seconds=24)
     timeouts = []

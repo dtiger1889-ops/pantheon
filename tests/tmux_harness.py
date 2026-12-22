@@ -15,11 +15,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
+
+from pantheon import stop
 
 libtmux = pytest.importorskip("libtmux")
 
@@ -58,6 +61,36 @@ def wait_until(predicate, message: str, timeout: float = 60.0, interval: float =
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out waiting: {message}")
         time.sleep(interval)
+
+
+PROC = Path("/proc")
+
+
+def pane_processes(pane_pids, proc_root: Path = PROC) -> list[dict]:
+    """Every process in the panes' own trees right now, each with its MSYS2 pid and its Windows
+    pid (`{"msys_pid", "winpid", "name"}`). A pane pid with no readable `/proc/<pid>/winpid` is
+    dropped: the raw number is never used in its place."""
+    table = stop.scan(proc_root)
+    roots = [int(raw) for raw in pane_pids if raw.isdigit() and int(raw) in table]
+    own = {os.getpid()}
+    found = stop._descendants(roots, stop._children(table), skip=own, prune=own)
+    return [stop._proc(pid, table) for pid in sorted(found)]
+
+
+def end_survivors(recorded, proc_root: Path = PROC, kill=os.kill) -> list[int]:
+    """End each recorded process that outlived its server, one at a time, right after checking it
+    is still the same process. It signals the MSYS2 pid and never calls taskkill: an MSYS2 signal
+    cannot reach a native Windows program, whatever its number. Returns the MSYS2 pids ended."""
+    ended = []
+    for proc in recorded:
+        if not stop.is_alive(proc, proc_root):
+            continue
+        try:
+            kill(proc["msys_pid"], signal.SIGKILL)
+        except OSError:
+            continue                                 # it exited between the check and the signal
+        ended.append(proc["msys_pid"])
+    return ended
 
 
 class Launcher:
@@ -183,23 +216,22 @@ class Launcher:
         # (started via the `wrap()` shell in bin/pantheon) can survive it (a leftover pane process
         # from an earlier test held a later `pytest | tail` wrapper's stdout pipe open, hanging it
         # well after pytest itself had already exited 0). Collect
-        # every pane pid on both throwaway sockets before the kill, then force-kill any survivor
-        # and its children by pid so nothing from this test outlives it.
-        pane_pids: list[str] = []
+        # every process in the panes on both throwaway sockets before the kill, then end any
+        # survivor so nothing from this test outlives it.
+        #
+        # Never taskkill here: `#{pane_pid}` is an MSYS2 pid and taskkill takes a Windows pid, and
+        # the two number ranges overlap, so it would end whatever unrelated Windows program holds
+        # that number. `pane_processes` records each process while its pane is alive;
+        # `end_survivors` signals only one that is still the same process.
+        recorded: list[dict] = []
         for socket in (self.socket, self.outer_socket):
             cp = subprocess.run([TMUX, "-S", socket, "list-panes", "-a", "-F", "#{pane_pid}"],
                                 env=self.env, capture_output=True, text=True, timeout=10)
             if cp.returncode == 0:
-                pane_pids += [pid for pid in cp.stdout.split() if pid]
+                recorded += pane_processes(cp.stdout.split())
             subprocess.run([TMUX, "-S", socket, "kill-server"], env=self.env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        for pid in pane_pids:
-            # `//T //F`, not `/T /F`: MSYS2 rewrites a single-slash `/T`/`/F` into a Windows
-            # path (`T:/`, `F:/`) before exec'ing a native binary like taskkill.exe, so this
-            # cleanup has probably never actually torn anything down. The
-            # doubled slash tells MSYS's argv translation to leave the flag alone.
-            subprocess.run(["taskkill", "//T", "//F", "//PID", pid],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        end_survivors(recorded)
 
     # -- walk helpers ---------------------------------------------------------
     def isolate_home(self) -> Path:

@@ -1661,7 +1661,9 @@ class SupervisorPane(KeepAlive, Widget):
         Code's own default when that is set to `default` too."""
         value = getattr(self.cfg.new_session_settings(), kind, "default")
         if value and value != "default":
-            return model_picker.describe(value) if kind == "model" else value
+            if kind == "model":
+                return model_picker.describe(model_picker.newest_for_start(value, self.cfg.claude_home))
+            return value
         cc_model, cc_effort = model_picker.claude_code_defaults(self.cfg.claude_home)
         value = cc_model if kind == "model" else cc_effort
         if not value:
