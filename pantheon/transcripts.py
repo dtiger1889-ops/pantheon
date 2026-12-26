@@ -201,7 +201,8 @@ def _scan(path: Path) -> TranscriptInfo:
             message = rec.get("message")
             if not isinstance(message, dict):
                 message = {}
-            if not got_latest:
+            # `<synthetic>` = Claude Code's own error or limit notice, not an answer from a model.
+            if not got_latest and message.get("model") != "<synthetic>":
                 model = message.get("model")
                 effort = rec.get("effort")
                 usage = message.get("usage")
@@ -239,6 +240,11 @@ def is_dispatch_title(title: Optional[str]) -> bool:
     read a file -- so it works equally from `read_transcript(...).title` (a live row) or
     `dispatch.sessions.title_of(...)` (a recent/closed one)."""
     return bool(title) and title.strip().lower() == DISPATCH_TITLE
+
+
+def last_model(path: Path) -> Optional[str]:
+    """The model of the newest answer in one transcript file. Raises OSError when it is missing."""
+    return _scan(path).model
 
 
 def read_transcript(session_id: str, cwd: str, claude_home: Optional[Path] = None) -> TranscriptInfo:

@@ -219,7 +219,7 @@ def test_the_command_line_carries_model_effort_and_a_name_only_when_asked():
 def test_the_assistant_settings_default_to_opus_medium_and_can_be_blanked():
     cfg = config_mod.Config()
     settings = cfg.assistant_settings()
-    assert (settings.model, settings.effort, settings.name) == ("claude-opus-5-5", "medium",
+    assert (settings.model, settings.effort, settings.name) == ("opus", "medium",
                                                                 "Pantheon Assistant")
     blank = config_mod.Config(assistant={"model": "", "effort": " ", "name": ""}).assistant_settings()
     assert (blank.model, blank.effort, blank.name) == ("", "", "")

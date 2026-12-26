@@ -290,18 +290,36 @@ class ThemeOverrides:
 
 
 @dataclass(frozen=True)
+class Models:
+    """`[models]` in pantheon.toml (`pantheon/current_model.py`). `opus` = the current Opus; empty =
+    the newest one known. `retired` = Opus versions Pantheon never starts; read only with `opus` set."""
+
+    opus: str = ""
+    retired: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Models":
+        data = data or {}
+        retired = data.get("retired") or ()
+        if isinstance(retired, str):
+            retired = (retired,)
+        return cls(opus=str(data.get("opus") or ""), retired=tuple(str(r) for r in retired))
+
+
+@dataclass(frozen=True)
 class NewSession:
     """`[new_session]` in pantheon.toml: what the `n` picker
     preselects for model/effort on a fresh session, so it stops defaulting to whatever the
     installed Claude Code CLI ships with (Sonnet, low) -- a phone session came up on exactly that.
-    `"default"` for either field means "don't touch it, keep the CLI's own default"; picking a real
+    `"default"` for either field means "don't touch it, keep the CLI's own default" (for the model
+    only while `[models] opus` is empty; else it means that Opus); picking a real
     value here means the launcher applies it right after the session opens (`pane.py`
     `_apply_launch_options`, the same path the row toolbar's `m`/`e` actions use)."""
 
-    # the user, 2026-10-06: "I want it to be opus 5.5 1m context medium". Passed as start flags,
-    # so a `/model` typed into another session (which Claude Code saves as its own default)
-    # never changes what a new Pantheon session gets.
-    model: str = "claude-opus-5-5[1m]"
+    # Passed as start flags, so a `/model` typed into another session (which Claude Code saves as
+    # its own default) never changes what a new Pantheon session gets. The word `opus`, never a
+    # version: `[models] opus` says which one it is.
+    model: str = "opus[1m]"
     effort: str = "medium"
 
     @classmethod
@@ -358,7 +376,9 @@ class Assistant:
     session that stands in for Claude Desktop's Dispatch.
     `enabled = false` turns the whole thing off (no window, no sidebar line); `folder` is where it
     works, "" = the workspace root (`Config.projects_root`). `model` and `effort` are passed on
-    the command line every time it starts or is resumed; "" = Claude Code's own default. `name` is the
+    the command line every time it starts or is resumed; "" = Claude Code's own default (an empty
+    `model` with `[models] opus` set: a new one starts on the `[new_session]` model, a resumed one
+    keeps its own). `name` is the
     display name a NEW conversation gets at its first start (`--name`); a resumed or adopted one
     keeps whatever name it has. `memory` is the long-term memory folder the Assistant shares with
     Claude Desktop's Dispatch; "" = find
@@ -366,7 +386,7 @@ class Assistant:
 
     enabled: bool = True
     folder: str = ""
-    model: str = "claude-opus-5-5"
+    model: str = "opus"
     effort: str = "medium"
     name: str = "Pantheon Assistant"
     memory: str = ""
@@ -523,6 +543,7 @@ class Config:
     appearance: dict[str, Any] = field(default_factory=dict)  # owns the keys
     theme: dict[str, Any] = field(default_factory=dict)  # owns the keys ([theme] palette preset + overrides)
     standalone: dict[str, Any] = field(default_factory=dict)  # owns the keys
+    models: dict[str, Any] = field(default_factory=dict)  # `[models]`; read only through models_settings()
     new_session: dict[str, Any] = field(default_factory=dict)  # follow-up owns the keys; `[new_session]`
     keys: dict[str, Any] = field(default_factory=dict)  # owns the keys; `[keys]`
     tools: Tools = field(default_factory=Tools)
@@ -634,6 +655,10 @@ class Config:
     def standalone_settings(self) -> Standalone:
         """`self.standalone` as a typed `Standalone` with defaults filled in."""
         return Standalone.from_dict(self.standalone)
+
+    def models_settings(self) -> Models:
+        """`self.models` (the raw `[models]` TOML dict) as a typed `Models`."""
+        return Models.from_dict(self.models)
 
     def new_session_settings(self) -> NewSession:
         """`self.new_session` (the raw `[new_session]` TOML dict) as a typed `NewSession` with

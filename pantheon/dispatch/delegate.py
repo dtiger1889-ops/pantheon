@@ -27,15 +27,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from .. import config as config_mod
+from .. import current_model
 from . import reach as reach_mod
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
-# Tier ladder: executor -> sonnet (default),
-# planner -> claude-opus-5-5, taste -> fable.
+# Tier ladder: executor -> sonnet (default), planner -> the current Opus, taste -> fable.
 TIER_LADDER = {
     "executor": "sonnet",
-    "planner": "claude-opus-5-5",
+    "planner": "opus",
     "taste": "fable",
 }
 DEFAULT_TIER = "executor"
@@ -57,13 +58,15 @@ class DelegateResult:
     log_path: Optional[str] = None
 
 
-def resolve_model(tier: Optional[str], model: Optional[str]) -> str:
+def resolve_model(tier: Optional[str], model: Optional[str], cfg=None) -> str:
     """`model` (a raw alias, passed to the fallback as `-Model`) always wins; otherwise the
     tier ladder; an unrecognised tier falls back to the default tier's model rather than raising
-    -- a typo in `--tier` should degrade, not break the delegation."""
-    if model:
-        return model
-    return TIER_LADDER.get(tier or DEFAULT_TIER, TIER_LADDER[DEFAULT_TIER])
+    -- a typo in `--tier` should degrade, not break the delegation. An Opus becomes a full id,
+    the current one for `opus` or a retired version (`pantheon/current_model.py`)."""
+    chosen = model or TIER_LADDER.get(tier or DEFAULT_TIER, TIER_LADDER[DEFAULT_TIER])
+    if "opus" not in chosen.lower() and chosen.lower() != "default":
+        return chosen
+    return current_model.start_model(chosen, cfg if cfg is not None else config_mod.Config())
 
 
 def env_prefix() -> str:
@@ -179,6 +182,10 @@ def delegate(task: str, *, tier: Optional[str] = None, model: Optional[str] = No
         argv, stdin=kw.pop("stdin", subprocess.DEVNULL), capture_output=True, text=True, **kw))
     directory = directory or os.getcwd()
     project = project or (Path(directory).name or "delegate")
+    # An Opus is named in full on both paths: the fallback's own ladder may still mean an older one.
+    resolved = resolve_model(tier, model, cfg)
+    if model or "opus" in resolved:
+        model = resolved
 
     if reachable():
         invocation = build_claude_invocation(task, tier=tier, model=model, perm=perm)
@@ -212,8 +219,6 @@ def delegate(task: str, *, tier: Optional[str] = None, model: Optional[str] = No
 def main(argv: Optional[list[str]] = None) -> int:
     import argparse
 
-    from .. import config as config_mod
-
     parser = argparse.ArgumentParser(prog="pantheon delegate")
     parser.add_argument("task", help="the task text handed to the Claude worker")
     parser.add_argument("--tier", choices=sorted(TIER_LADDER), default=None,
@@ -228,7 +233,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         cfg = config_mod.load()
     except Exception:
-        cfg = None
+        # An unreadable pantheon.toml still never starts an old Opus: the newest known one stands in.
+        cfg = config_mod.Config(models={"opus": "newest", "retired": ["claude-opus-5-5", "claude-opus-5"]})
     result = delegate(args.task, tier=args.tier, model=args.model, perm=args.perm,
                       directory=args.directory, project=args.project, cfg=cfg)
     print(result.message)

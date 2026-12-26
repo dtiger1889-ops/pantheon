@@ -43,6 +43,7 @@ from textual.widgets import Footer, Static
 from .. import assistant as assistant_mod
 from .. import config as config_mod
 from .. import connectors as connectors_mod
+from .. import current_model
 from .. import orphan as orphan_mod
 from ..keepalive import KeepAlive
 from .. import restart as restart_mod
@@ -82,6 +83,7 @@ PROJECTS_CACHE_SECONDS = 30   # the sidebar's project list scans the workspace f
 PIT_TITLE = "THE PIT · agents"
 QUEUE_TITLE = "QUEUE"
 BUDGET_TITLE = "BUDGET"
+MODEL_NOTICE_S = 1800
 SESSIONS_TITLE = "SESSIONS"
 
 # Layouts (see the module docstring).
@@ -177,6 +179,8 @@ TIP_ROTATE_S = 11.0
 
 class DeckApp(KeepAlive, App):
     """`python -m pantheon.deck` runs this in tmux window 0."""
+
+    _model_notice = ""
 
     CSS = """
     Screen { layout: vertical; background: $background; }
@@ -359,6 +363,8 @@ class DeckApp(KeepAlive, App):
         theme_mod.apply(self)
         self.title = "PANTHEON"
         self.strip.border_title = BUDGET_TITLE
+        self._show_model_notice()
+        self.set_interval(MODEL_NOTICE_S, self._show_model_notice)
         self.sup.border_title = PIT_TITLE
         self.queue.border_title = QUEUE_TITLE
         self.rail.border_title = SESSIONS_TITLE
@@ -576,6 +582,11 @@ class DeckApp(KeepAlive, App):
 
     # ------------------------------------------------------------------ header / status
 
+    def _show_model_notice(self) -> None:
+        """The top line says when a newer Opus is out than the one sessions start on. Looked up here,
+        not in `_header_text`: that repaints every few seconds and this reads a file."""
+        self._model_notice = current_model.notice(self.cfg)
+
     def _refresh_header(self) -> None:
         try:
             self.query_one("#deck-header", Static).update(self._header_text())
@@ -654,6 +665,9 @@ class DeckApp(KeepAlive, App):
             line.append(" ")
         if tally["failed"]:
             line.append(f" {tally['failed']} failed ", style=f"bold white on {theme_mod.TOKENS['error']}")
+            line.append(" ")
+        if self._model_notice:
+            line.append(f" {self._model_notice} ", style=f"bold black on {theme_mod.TOKENS['warning']}")
             line.append(" ")
         line.append(f" {tally['working']} working ", style=f"bold black on {chrome}")
         dim_bits = [f"{tally[k]} {word}" for k, word in

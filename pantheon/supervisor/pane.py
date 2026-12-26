@@ -33,6 +33,7 @@ from textual.widgets import DataTable, Static
 from .. import assistant as assistant_mod
 from .. import config as config_mod
 from .. import connectors as connectors_mod
+from .. import current_model
 from ..keepalive import KeepAlive
 from .. import dialogs as dialogs_mod
 from .. import events as events_mod
@@ -1657,12 +1658,14 @@ class SupervisorPane(KeepAlive, Widget):
 
     def _new_session_default_words(self, kind: str) -> str:
         """What `default` means on the new-session model/effort screens, in words:
-        `Opus 5.5 · 1M-token context` / `medium` -- Pantheon's `[new_session]` value, or Claude
+        `Opus 5.6 · 1M-token context` / `medium` -- Pantheon's `[new_session]` value, or Claude
         Code's own default when that is set to `default` too."""
         value = getattr(self.cfg.new_session_settings(), kind, "default")
-        if value and value != "default":
-            if kind == "model":
-                return model_picker.describe(model_picker.newest_for_start(value, self.cfg.claude_home))
+        if kind == "model":
+            started = current_model.start_model("" if value == "default" else value, self.cfg)
+            if started:
+                return model_picker.describe(started)
+        elif value and value != "default":
             return value
         cc_model, cc_effort = model_picker.claude_code_defaults(self.cfg.claude_home)
         value = cc_model if kind == "model" else cc_effort
@@ -1744,7 +1747,8 @@ class SupervisorPane(KeepAlive, Widget):
             return self.say(NOT_TYPEABLE, role="warning")
         current, _effort = self._current_model_effort(row.session_id)
         cc_model, _cc_effort = model_picker.claude_code_defaults(self.cfg.claude_home)
-        detail = (f"Claude Code's default: {model_picker.describe(cc_model)}" if cc_model
+        managed = current_model.start_model("", self.cfg)
+        detail = model_picker.describe(managed) if managed else (f"Claude Code's default: {model_picker.describe(cc_model)}" if cc_model
                   else model_picker.DEFAULT_DETAIL["claude"])
         model_picker.open_picker(self.app, "claude", "pick a model", current,
                                  functools.partial(self._model_picked, row.session_id, row.window_index, target),
@@ -1753,6 +1757,8 @@ class SupervisorPane(KeepAlive, Widget):
     def _model_picked(self, session_id: str, window_index: int, target: str, alias: Optional[str]) -> None:
         if alias is None:
             return
+        if alias == "default" or current_model.is_retired(alias, self.cfg):
+            alias = current_model.start_model(alias, self.cfg)
         refusal = session_ctl.set_model(target, alias, tmux=self.cfg.tools.tmux)
         if refusal:
             return self.say(refusal, role="warning")
@@ -2003,6 +2009,8 @@ class SupervisorPane(KeepAlive, Widget):
         self._ns = {"project_dir": row.cwd, "who": "claude", "provider": "claude",
                     "interactive": interactive, "resume": False, "carry_from": row}
         self._ns.update(restart_mod.last_options_for(row.cwd, events))
+        if current_model.is_retired(self._ns.get("model"), self.cfg):
+            del self._ns["model"]
         self._ns_open("model")
 
     def _carry_offer_pending(self) -> bool:

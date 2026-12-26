@@ -130,7 +130,7 @@ def test_ensure_opens_the_window_once_then_learns_and_keeps_the_conversation_id(
     # a NEW conversation gets the configured name.
     # The rules file goes in at every start, with or without the shared memory folder.
     assert len(provider.calls) == 1 and provider.calls[0].pop("append_system_prompt_file")
-    assert provider.calls == [{"folder": ROOT, "window_name": "ASSISTANT", "start_model": "claude-opus-5-5",
+    assert provider.calls == [{"folder": ROOT, "window_name": "ASSISTANT", "start_model": "opus",
                                "start_effort": "medium", "name": "Pantheon Assistant"}]
     pane = first["pane_id"]
     assert assistant_mod.read_state(cfg)["pane_id"] == pane
@@ -236,7 +236,7 @@ def test_a_missing_window_comes_back_resuming_the_saved_conversation(tmp_path, m
     # A resume carries model + effort again but never a name: an existing conversation keeps its own.
     assert provider.calls[-1].pop("append_system_prompt_file")
     assert provider.calls[-1] == {"folder": ROOT, "window_name": "ASSISTANT", "resume": "conv-1",
-                                  "start_model": "claude-opus-5-5", "start_effort": "medium"}
+                                  "start_model": "opus", "start_effort": "medium"}
     assert "same conversation" in back["message"]
     state = assistant_mod.read_state(cfg)
     assert state["session_id"] == "conv-1" and state["pane_id"] == back["pane_id"] != pane

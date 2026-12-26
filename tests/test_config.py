@@ -243,7 +243,7 @@ def test_real_toml_has_a_standalone_block_and_stays_on_obsidian():
 
 def test_new_session_settings_default_when_the_toml_has_none():
     ns = config.Config().new_session_settings()
-    assert ns.model == "claude-opus-5-5[1m]"   # the user, 2026-10-06: Opus 5.5, 1M context, medium
+    assert ns.model == "opus[1m]"   # the word, never a version: `[models] opus` says which
     assert ns.effort == "medium"
 
 

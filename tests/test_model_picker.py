@@ -39,8 +39,8 @@ def lines(app) -> list[str]:
 def test_versions_used_lately_come_first_and_the_rest_wait_behind_show_all():
     usage = {"claude-opus-4-6": NOW - 3600, "claude-opus-5-5": NOW - 60}
     shown, hidden = mp.rank_versions("claude", "Opus", usage)
-    assert [m.value for m in shown] == ["claude-opus-5-5", "claude-opus-4-6"]
-    assert hidden == 6                                             # 5.5 1M, plan, 5, 4.8, 4.7, 4.5
+    assert [m.value for m in shown] == ["claude-opus-5-5", "claude-opus-4-6", "claude-opus-5-6"]
+    assert hidden == 7                                 # 5.6 1M, 5.5 1M, plan, 5, 4.8, 4.7, 4.5
     everything, none_hidden = mp.rank_versions("claude", "Opus", usage, show_all=True)
     assert none_hidden == 0
     assert {m.value for m in everything} == {m.value for m in mp.CLAUDE_MODELS if m.family == "Opus"}
@@ -203,7 +203,7 @@ def test_m_opens_families_first_then_versions_with_show_all(tmp_path, monkeypatc
     assert [cols(line)[1] for line in seen["families"]] == ["Opus", "Fable", "Sonnet", "Haiku", "default"]
     assert "used 2m ago" in seen["families"][0] and "more under show all" in seen["families"][0]
     assert seen["version_title"].startswith("pick a model · Opus version")
-    assert [cols(line)[0] for line in seen["versions"]] == ["1", "2", "a"]
+    assert [cols(line)[0] for line in seen["versions"]] == ["1", "2", "3", "a"]   # 3 = the newest, unused
     assert "5.5" in seen["versions"][0] and "claude-opus-5-5" in seen["versions"][0]
     assert "4.8" in seen["versions"][1]
     assert cols(seen["versions"][-1])[0:2] == ["a", "show"] and "not used in 30 days" in seen["versions"][-1]

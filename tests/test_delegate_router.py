@@ -51,7 +51,7 @@ def test_path_a_when_reachable_builds_ssh_new_window_with_planner_model():
     assert "new-window" in joined
     assert "-n proj" in joined
     assert "-c /c/proj" in joined
-    assert "claude-opus-5-5" in joined            # planner tier resolved
+    assert "--model claude-opus-" in joined       # planner tier resolved to a full id
     assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0" in joined
     assert "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT" in joined
     assert "read CHECKPOINT.md and summarize open threads" in joined

@@ -153,11 +153,12 @@ async def test_path_a_new_claude_with_choices_starts_with_them_as_flags(tmp_path
 
 @drives_the_screen
 async def test_path_b_stock_config_picks_up_the_new_session_effort_default(tmp_path, monkeypatch):
-    """`make_cfg` builds a plain `config_mod.Config()`, whose `[new_session]` defaults are Opus 5.5
+    """`make_cfg` builds a plain `config_mod.Config()`, whose `[new_session]` defaults are Opus
     with the 1M window at medium effort. The `default` line starts highlighted
     on both screens and says what it is; pressing straight Enter through model/effort/mode starts
     with exactly those as start flags, whatever Claude Code's own saved default is."""
     cfg, root = make_cfg(tmp_path)
+    cfg = dataclasses.replace(cfg, models={"opus": "claude-opus-5-6"})
     app, claude, codex, typed = await start_deck(cfg, monkeypatch)
     async with app.run_test(size=(200, 50)) as pilot:
         await pilot.pause()
@@ -166,7 +167,7 @@ async def test_path_b_stock_config_picks_up_the_new_session_effort_default(tmp_p
         await pick_project(pilot, app, "loom")
         await pilot.press("c"); await pilot.pause()
         assert app.screen.current == "default"                             # `default` highlighted
-        assert "Opus 5.5 · 1M-token context" in next(o.detail for o in app.screen.options if o.value == "default")
+        assert "Opus 5.6 · 1M-token context" in next(o.detail for o in app.screen.options if o.value == "default")
         await pilot.press("enter"); await pilot.pause()   # model default
         assert app.screen.current == "default"
         assert next(o.detail for o in app.screen.options if o.value == "default") == "medium"
@@ -175,7 +176,7 @@ async def test_path_b_stock_config_picks_up_the_new_session_effort_default(tmp_p
         assert isinstance(app.screen, TextPrompt)
         await pilot.press("enter")
         await wait_launch(app, claude, pilot)
-    assert claude.calls[0]["options"] == {"start_model": "claude-opus-5-5[1m]", "start_effort": "medium"}
+    assert claude.calls[0]["options"] == {"start_model": "opus[1m]", "start_effort": "medium"}
     assert claude.calls[0]["briefing"] == ""
     assert typed.calls == []
 

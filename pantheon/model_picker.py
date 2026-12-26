@@ -75,6 +75,8 @@ CLAUDE_MODELS = [
     ModelChoice("claude", "Fable", "5.2", "claude-fable-5-2"),
     ModelChoice("claude", "Fable", "5.1", "claude-fable-5-1"),
     ModelChoice("claude", "Fable", "5", "claude-fable-5"),
+    ModelChoice("claude", "Opus", "5.6", "claude-opus-5-6"),
+    ModelChoice("claude", "Opus", "5.6", "claude-opus-5-6[1m]", "1M-token context"),
     ModelChoice("claude", "Opus", "5.5", "claude-opus-5-5"),
     ModelChoice("claude", "Opus", "5.5", "claude-opus-5-5[1m]", "1M-token context"),
     ModelChoice("claude", "Opus", "plan", "opusplan", "Opus plans, Sonnet works"),
@@ -505,11 +507,13 @@ def age_words(seconds: float) -> str:
 
 
 def rank_versions(provider: str, family: str, usage: dict[str, float], current: Optional[str] = None,
-                  show_all: bool = False) -> tuple[list[ModelChoice], int]:
+                  show_all: bool = False,
+                  retired: Optional[Callable[[str], bool]] = None) -> tuple[list[ModelChoice], int]:
     """(the versions to list, how many are hidden). Used ones first, newest use first; then the
     rest in catalogue order (newest release first). Hidden unless `show_all`: not used in
-    `RECENT_DAYS`, not the family's newest, not the current model."""
-    members = [m for m in catalogue(provider)[1] if m.family == family]
+    `RECENT_DAYS`, not the family's newest, not the current model. A `retired` one is never listed."""
+    members = [m for m in catalogue(provider)[1]
+               if m.family == family and not (retired and retired(m.value))]
     if not members:
         return [], 0
     current_value = resolve(current, provider)
@@ -538,13 +542,14 @@ def version_label(m: ModelChoice) -> str:
 # --------------------------------------------------------------------------- the two screens
 
 def family_options(provider: str, usage: dict[str, float], current: Optional[str], now: float,
-                   default_detail: Optional[str] = None):
+                   default_detail: Optional[str] = None,
+                   retired: Optional[Callable[[str], bool]] = None):
     """`default_detail` says what `default` stands for; the generic `DEFAULT_DETAIL` wording when not given."""
     from .widgets.modal import PickOption
 
     options = []
     for fam in rank_families(provider, usage):
-        shown, hidden = rank_versions(provider, fam.name, usage, current)
+        shown, hidden = rank_versions(provider, fam.name, usage, current, retired=retired)
         last = max((usage.get(m.value, 0.0) for m in catalogue(provider)[1] if m.family == fam.name), default=0.0)
         bits = [" · ".join(dict.fromkeys(m.version for m in shown))]
         bits.append(f"used {age_words(now - last)}" if last else f"not used in {RECENT_DAYS} days")
@@ -557,10 +562,11 @@ def family_options(provider: str, usage: dict[str, float], current: Optional[str
 
 
 def version_options(provider: str, family: str, usage: dict[str, float], current: Optional[str],
-                    now: float, show_all: bool = False):
+                    now: float, show_all: bool = False,
+                    retired: Optional[Callable[[str], bool]] = None):
     from .widgets.modal import PickOption
 
-    shown, hidden = rank_versions(provider, family, usage, current, show_all)
+    shown, hidden = rank_versions(provider, family, usage, current, show_all, retired)
     options = []
     for i, m in enumerate(shown[:9]):
         when = usage.get(m.value)
@@ -583,8 +589,10 @@ def open_picker(app, provider: str, heading: str, current: Optional[str],
     """Push the family screen; the version screen follows. `on_done(value)` gets the chosen
     value, `"default"`, or `None` when Escape left the family screen. `heading` is the start of
     both titles (`model for garden_notes`, `pick a model`). `default_detail`: what `default` is."""
+    from .current_model import is_retired
     from .widgets.modal import Pick
 
+    retired = (lambda value: is_retired(value, cfg)) if cfg is not None else None
     if usage is None:
         usage = load_usage(cfg).get(provider, {}) if cfg is not None else {}
     now = time.time() if now is None else now
@@ -594,7 +602,7 @@ def open_picker(app, provider: str, heading: str, current: Optional[str],
     def families() -> None:
         app.push_screen(
             Pick(f"{heading} · family first  (Esc = back)",
-                 family_options(provider, usage, current, now, default_detail), current=family_current),
+                 family_options(provider, usage, current, now, default_detail, retired), current=family_current),
             family_picked)
 
     def family_picked(value: Optional[str]) -> None:
@@ -606,7 +614,7 @@ def open_picker(app, provider: str, heading: str, current: Optional[str],
         wanted = resolve(current, provider)
         app.push_screen(
             Pick(f"{heading} · {family} version  (Esc = families)",
-                 version_options(provider, family, usage, current, now, show_all), current=wanted),
+                 version_options(provider, family, usage, current, now, show_all, retired), current=wanted),
             lambda value: version_picked(family, value))
 
     def version_picked(family: str, value: Optional[str]) -> None:

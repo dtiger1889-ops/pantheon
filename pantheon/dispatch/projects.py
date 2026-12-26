@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Optional
 
+from .. import current_model
 from .. import events as events_mod
 from ..models import Event, LaunchResult, parse_ts, utcnow_iso
 from ..providers import get_providers
@@ -329,6 +330,9 @@ def _cli_open(cfg, args) -> int:
                            launch_options=options or None)
     # Model/effort/mode went on the command line inside `start_session`; nothing to type after.
     print(result.message)
+    newer = current_model.notice(cfg) if provider_name == "claude" else ""
+    if newer:
+        print(newer)
     return 0 if result.ok else 1
 
 

@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from .. import config as config_mod
 from .. import dialogs as dialogs_mod
-from .. import model_picker
+from .. import current_model
 from .. import tmuxctl
 from ..dispatch import briefing as briefing_mod
 from ..dispatch import sessions as sessions_mod
@@ -49,11 +49,9 @@ VERIFY_DELIVERY = True
 log = logging.getLogger("pantheon.providers.claude")
 
 
-# `--effort` values Claude Code 2.1.283 takes (`claude --help`); a model name is passed only when
-# it is plain (letters, digits, `-`, `.`, `_`, `[`, `]`), since it is typed into a bash prompt.
+# `--effort` values Claude Code 2.1.283 takes (`claude --help`).
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
-_SAFE_ARG = re.compile(r"^[A-Za-z0-9._\[\]-]+$")
 
 
 _PASTE_SERIAL = itertools.count(1)
@@ -156,6 +154,15 @@ class TranscriptWatch:
         return False
 
 
+def model_flag(model: Optional[str]) -> str:
+    """` --model <name>`, or nothing for an empty or unsafe name."""
+    model = str(model or "").strip()
+    if not model or not current_model.SAFE_NAME.match(model):
+        return ""
+    # `[1m]` is a bash glob pattern: quote a name that carries one.
+    return f" --model '{model}'" if "[" in model else f" --model {model}"
+
+
 def claude_command(base: str, options: Optional[dict] = None) -> str:
     """The command typed into the new window. `options["resume"]` adds `--continue`, which reopens the
     most recent Claude Code conversation in that folder -- the way back after a deck restart or
@@ -167,10 +174,7 @@ def claude_command(base: str, options: Optional[dict] = None) -> str:
         cmd += f" --resume {resume}"      # exactly that conversation
     elif resume:
         cmd += " --continue"              # the most recent one in the folder
-    model = str(options.get("start_model") or "").strip()
-    if model and _SAFE_ARG.match(model):
-        # `[1m]` is a bash glob pattern: quote a name that carries one.
-        cmd += f" --model '{model}'" if "[" in model else f" --model {model}"
+    cmd += model_flag(options.get("start_model"))
     effort = str(options.get("start_effort") or "").strip().lower()
     if effort in EFFORTS:
         cmd += f" --effort {effort}"
@@ -374,9 +378,9 @@ class ClaudeProvider:
             watch = TranscriptWatch(transcript_folder(getattr(self.cfg, "claude_home", ""), project_dir))
         info["watch"] = watch
         resumed = bool(options.get("resume"))
-        if options.get("start_model"):
-            options["start_model"] = model_picker.newest_for_start(
-                options["start_model"], getattr(self.cfg, "claude_home", "") or "")
+        # The one place every deck, command-line, timed, restart and Assistant start goes through.
+        options["start_model"] = current_model.launch_model(
+            options.get("start_model"), options.get("resume"), project_dir, self.cfg)
         # A tmux login shell lands in HOME and ignores -c: cd explicitly.
         tmuxctl.send_text(target, f'cd "{project_dir}"', tmux=tmux)
         tmuxctl.send_text(target, claude_command(self.cfg.tools.claude, options) + exit_suffix(),

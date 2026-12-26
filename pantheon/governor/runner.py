@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .. import config as config_mod
+from .. import current_model
 from .. import events as events_mod
 from .. import eventcache as eventcache_mod
 from .. import tmuxctl
 from ..hud import sources as hud_sources
 from ..models import AgentState, Event, TmuxWindow, format_clock, parse_ts, utcnow_iso
+from ..providers.claude import model_flag
 from ..supervisor import state as state_mod
 from . import parked as parked_mod
 from . import policy
@@ -227,6 +229,8 @@ class GovernorRunner:
             return  # Caution amber, top of sort (models.AgentStatus.RESUME_FAILED); the user's call now
 
         command = {1: f"{claude} --resume {session_id}", 2: f"{claude} -c", 3: claude}[rung]
+        command += model_flag(current_model.launch_model(
+            "", {1: session_id, 2: True, 3: None}[rung], cwd or ".", self.cfg))
         index = tmuxctl.new_window(session, window_name, cwd or ".", tmux=tmux, detached=True)
         if index is None:
             self._log_event("resume", session_id=session_id, rung=rung, cwd=cwd, ok=False)

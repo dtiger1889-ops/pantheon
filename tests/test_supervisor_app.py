@@ -568,14 +568,14 @@ def test_m_picks_a_model_and_types_the_slash_command(tmp_path, monkeypatch):
             await pilot.pause()
             await pilot.press("o")           # Opus family
             await pilot.pause()
-            await pilot.press("1")           # its newest version, 5.5 (no usage in tests)
+            await pilot.press("1")           # its newest version (no usage in tests)
             await pilot.pause()
             return str(app.query_one("#status", Static).content)
 
     status = asyncio.run(drive())
-    assert "asked window 3 to switch to claude-opus-5-5" in status
+    assert "asked window 3 to switch to claude-opus-5-6" in status
     sent = [c for c in fake.calls if c[:2] == ("send-keys", "-t")]
-    assert ("send-keys", "-t", "pantheon:3", "-l", "/model claude-opus-5-5") in sent
+    assert ("send-keys", "-t", "pantheon:3", "-l", "/model claude-opus-5-6") in sent
     assert ("send-keys", "-t", "pantheon:3", "Enter") in sent
 
 

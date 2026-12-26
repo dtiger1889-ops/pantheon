@@ -3,7 +3,7 @@
 #
 #   pantheon-delegate "read CHECKPOINT.md and summarize open threads"
 #   pantheon-delegate --tier planner "design the ingestion refactor"
-#   pantheon-delegate --model claude-opus-4-8 --perm bypassPermissions "port the reader to v5"
+#   pantheon-delegate --model opus --perm bypassPermissions "port the reader to v5"
 #   pantheon-delegate --dir /c/some/project "..."
 #
 # Detects whether the pantheon tmux (session 0) is reachable over ssh; if so the worker opens as
