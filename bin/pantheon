@@ -252,6 +252,19 @@ if tmux info >/dev/null 2>&1; then
   tmux set-environment -gu CLAUDECODE 2>/dev/null
 fi
 
+# Windows session 0 (where sshd puts everything) has no screen: a browser opened from there is
+# invisible and still locks the everyday profile, so Chrome then cannot open on the desktop.
+# Claude Code opens links through $BROWSER when it is set, so there it gets a program that does
+# nothing, and `/login` prints its link instead. The export reaches a server started below; the
+# set-environment reaches new windows of one already running. This process's session is the
+# server's: a tmux socket cannot be shared between Windows sessions. On the desktop, or when the
+# session cannot be read, BROWSER is left alone.
+WIN_SESSION="$("$PY" -c 'import ctypes as c; k = c.CDLL("kernel32.dll"); n = c.c_ulong(); print(n.value if k.ProcessIdToSessionId(c.c_ulong(k.GetCurrentProcessId()), c.byref(n)) else "")' 2>/dev/null </dev/null)"
+if [ "$WIN_SESSION" = 0 ] && NO_BROWSER="$(cygpath -m /usr/bin/true.exe 2>/dev/null)"; then
+  export BROWSER="$NO_BROWSER"
+  tmux set-environment -g BROWSER "$BROWSER" 2>/dev/null
+fi
+
 # First run in this folder: no settings file yet. Three plain questions, then it writes one and
 # keeps going. `--no-attach` means a script is driving this, so it never waits on
 # a question -- it takes the suggested answer for everything instead.

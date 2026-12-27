@@ -8,6 +8,10 @@ Never open your normal browser from this side: no `start`/`explorer`/`rundll32` 
 `chrome.exe` without the lane's profile. Those run invisibly in session 0 and can lock the
 everyday browser profile until the hidden process is ended.
 
+`bin/pantheon` guards the case nobody types: in session 0 it sets `BROWSER` to `true.exe`, a
+program that does nothing, for every new window. Claude Code's `/login` then prints its link to
+open on your own screen. The lane is unaffected: it starts its browsers by exe path.
+
 ## 1. Start it, use it, stop it
 
 ```

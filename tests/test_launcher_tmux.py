@@ -69,6 +69,32 @@ def test_the_server_it_starts_leaves_an_exit_record_when_it_ends(started):
     assert str(row["msys_pid"]) == pid and row["exit_code"] == 0 and row["signal"] is None
 
 
+def _new_window_browser(launcher, out) -> str:
+    """$BROWSER as a program in a brand-new window sees it."""
+    launcher.tmux("new-window", "-d", "-t", f"{SESSION}:", f"printf '[%s]' \"$BROWSER\" > '{out}'")
+    wait_until(lambda: out.exists() and out.read_text().endswith("]"), "the new window wrote nothing")
+    return out.read_text()[1:-1]
+
+
+def test_a_new_window_in_session_0_cannot_open_an_invisible_browser(launcher, tmp_path):
+    """Session 0 has no screen, so links there go to a program that does nothing: on a server the
+    launcher starts, and on one that was already running without the setting. On the desktop
+    BROWSER stays as it was."""
+    from pantheon.browser_lane import WinOps
+    expected = ""
+    if WinOps().session_id() == 0:
+        expected = subprocess.run(["cygpath", "-m", "/usr/bin/true.exe"], capture_output=True,
+                                  text=True, timeout=10).stdout.strip()
+    launcher.env.pop("BROWSER", None)
+    launcher.run("--no-attach")
+    assert _new_window_browser(launcher, tmp_path / "started") == expected
+
+    launcher.tmux("set-environment", "-gu", "BROWSER")
+    assert _new_window_browser(launcher, tmp_path / "unset") == ""
+    launcher.run("--no-attach")
+    assert _new_window_browser(launcher, tmp_path / "running") == expected
+
+
 def _with_server_log_on(text: str) -> str:
     """The live config's text with `[health] server_log = true`, whether or not it has a [health]
     table or that key already (a second [health] table would not parse)."""
