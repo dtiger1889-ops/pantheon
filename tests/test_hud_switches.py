@@ -159,6 +159,21 @@ def test_the_config_flag_still_turns_ccusage_on(cfg):
     assert switches.ccusage_on(dataclasses.replace(cfg, ccusage_enabled=True)) is True
 
 
+def test_pantheon_ccusage_off_beats_the_switch_and_the_config_flag(cfg, monkeypatch):
+    """The launcher tests set PANTHEON_CCUSAGE=off (tests/tmux_harness.py): their throwaway deck
+    must never run the real ccusage over every Claude log on the machine."""
+    import dataclasses
+    switches.set_switch(cfg, "ccusage", True)
+    flagged = dataclasses.replace(config.Config(state_dir=str(cfg.state_dir) + "-flag"),
+                                  ccusage_enabled=True)
+    monkeypatch.delenv("PANTHEON_CCUSAGE", raising=False)
+    assert switches.ccusage_on(cfg) is True
+    assert switches.ccusage_on(flagged) is True
+    monkeypatch.setenv("PANTHEON_CCUSAGE", "off")
+    assert switches.ccusage_on(cfg) is False
+    assert switches.ccusage_on(flagged) is False
+
+
 # ---- the budget window ------------------------------------------------------------
 
 def _press(cfg, *keys, tmux=None, size=(92, 30)):

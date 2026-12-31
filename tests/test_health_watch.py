@@ -455,7 +455,7 @@ def test_three_timeouts_capture_alert_kill_and_restart(tmp_path):
     assert len((folders[0] / "events-tail.jsonl").read_text().splitlines()) == 100
     assert json.loads((folders[0] / "sample.json").read_text())["handle_types"] == {"Mutant": 2}
     kills = _kills(rig)
-    assert kills == [[kills[0][0], "//F", "//T", "//PID", "9001"]]
+    assert kills == [[kills[0][0], "//F", "//PID", "9001"]]
     assert rig.spawned[-1] == kills[0]           # the capture ran first, the kill last
     assert len(rig.restarts) == 1
     froze, restarted = rig.toasts
@@ -504,6 +504,86 @@ def test_a_server_that_is_gone_is_never_ended_by_its_old_windows_pid(tmp_path, n
     _freeze(rig)
     assert _kills(rig) == []
     assert len(rig.restarts) == 1                # the restart still goes ahead
+
+
+def test_a_frozen_server_that_could_not_be_ended_is_not_restarted_beside(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    rig.w.cycle()
+    rig.w.end_server = lambda server: False
+    _freeze(rig)
+    assert rig.restarts == [] and rig.w.left_frozen
+    assert "nothing was restarted" in rig.toasts[-1][1]
+
+
+def test_the_freeze_log_signal_goes_only_to_the_saved_server(tmp_path):
+    """The saved number is another tmux's by now: its name is right, its Windows number is not."""
+    rig = Rig(tmp_path, outcomes=["ok", "timeout"], freeze_log=True)
+    _proc(tmp_path, 77, 1, 9001, "tmux")
+    rig.w.cycle()
+    _proc(tmp_path, 77, 1, 4242, "tmux")
+    sent = []
+    rig.w.kill = lambda pid, sig: sent.append(pid)
+    rig.w.cycle()
+    assert sent == [] and "freeze_log_pid" not in rig.w.state
+
+
+def _proc(tmp_path, pid, ppid, winpid, name="bash"):
+    folder = tmp_path / "proc" / str(pid)
+    folder.mkdir(parents=True, exist_ok=True)
+    for key, value in (("ppid", ppid), ("winpid", winpid), ("exename", f"/usr/bin/{name}")):
+        (folder / key).write_text(str(value))
+
+
+def test_ending_the_server_reaches_only_its_own_processes_one_at_a_time(tmp_path):
+    rig = Rig(tmp_path)
+    _proc(tmp_path, 77, 1, 9001, "tmux")
+    _proc(tmp_path, 80, 77, 9010)                # a pane
+    _proc(tmp_path, 81, 80, 9011, "claude")      # what runs in it
+    _proc(tmp_path, 90, 1, 9001 + 77)            # somebody else's
+    _proc(tmp_path, 91, 90, 9021)
+    rig.w.end_server({"msys_pid": 77, "winpid": 9001})
+    assert [a[1:] for a in _kills(rig)] == [["//F", "//PID", "9001"], ["//F", "//PID", "9010"],
+                                            ["//F", "//PID", "9011"]]
+
+
+def test_a_child_whose_number_was_reused_while_the_server_ended_is_left_alone(tmp_path):
+    rig = Rig(tmp_path)
+    _proc(tmp_path, 77, 1, 9001, "tmux")
+    _proc(tmp_path, 80, 77, 9010)
+    real_spawn = rig.spawn
+
+    def spawn(argv, timeout, env=None):
+        if argv[-1] == "9001":
+            _proc(tmp_path, 80, 1, 5555, "game")   # the pane died; its number is a stranger's now
+        return real_spawn(argv, timeout, env)
+    rig.w.spawn = spawn
+    rig.w.end_server({"msys_pid": 77, "winpid": 9001})
+    assert [a[-1] for a in _kills(rig)] == ["9001"]
+
+
+def test_a_child_born_while_the_server_ended_goes_too(tmp_path):
+    rig = Rig(tmp_path)
+    _proc(tmp_path, 77, 1, 9001, "tmux")
+    _proc(tmp_path, 80, 77, 9010)
+    real_spawn = rig.spawn
+
+    def spawn(argv, timeout, env=None):
+        if argv[-1] == "9001":
+            _proc(tmp_path, 82, 80, 9012)
+        return real_spawn(argv, timeout, env)
+    rig.w.spawn = spawn
+    rig.w.end_server({"msys_pid": 77, "winpid": 9001})
+    assert [a[-1] for a in _kills(rig)] == ["9001", "9010", "9012"]
+
+
+@pytest.mark.parametrize("name", ["tmux", "tmux.exe", "game"])
+def test_without_a_saved_windows_pid_nothing_is_ended(tmp_path, name):
+    """The number may be another tmux server's by now: its name proves nothing."""
+    rig = Rig(tmp_path)
+    rig.w.kill = lambda *a: pytest.fail("no unchecked signal")
+    _proc(tmp_path, 77, 1, 9001, name)
+    rig.w.end_server({"msys_pid": 77, "winpid": None})
+    assert _kills(rig) == []
 
 
 def test_each_capture_item_is_bounded_and_the_total_is_capped(tmp_path):

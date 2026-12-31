@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .. import tmuxctl
+from .. import winproc
 
 POWERSHELL = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 SAMPLE_TIMEOUT_SECONDS = 20
@@ -262,7 +263,16 @@ def refresh_server(cfg, run: Optional[Callable] = None, proc_root: str = "/proc"
     msys_pid = ask_server_pid(cfg, run=run)
     if not msys_pid:
         return read_server(cfg)
-    record = {"msys_pid": msys_pid, "winpid": winpid_of(msys_pid, proc_root),
+    winpid = winpid_of(msys_pid, proc_root)
+    # When Windows started it: tells it from a later process that gets both of its numbers.
+    created = winproc.created(winpid) if str(proc_root) == "/proc" else None
+    if winpid is None or created is None:
+        # One failed look must not erase what is known of the same server: a freeze before the next
+        # good look could then not end it. A wrong pair does no harm, as it is checked before use.
+        kept = read_server(cfg)
+        if kept.get("msys_pid") == msys_pid and winpid in (None, kept.get("winpid")):
+            winpid, created = kept.get("winpid"), kept.get("created")
+    record = {"msys_pid": msys_pid, "winpid": winpid, "created": created,
               "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     try:
         path = server_path(cfg)

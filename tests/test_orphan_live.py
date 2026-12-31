@@ -8,7 +8,7 @@ never checks again. This test starts such a redrawing Textual app on a private s
 the server the abrupt way, and requires the process to be gone within seconds. It failed (process
 still alive) with the timer-based watch and passes with the watchdog thread.
 
-Isolation: a private `-L` socket named for this test run, `TMUX` unset in the child's environment,
+Isolation: a socket in the test's own folder, `TMUX` unset in the child's environment,
 and a cleanup that kills only the pids this test started. Skips when tmux, `/proc/<pid>/winpid` or
 `taskkill` are not reachable (a Desktop-app session, or a non-MSYS2 Python).
 """
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import textwrap
@@ -26,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from pantheon import stop
+from tests import kill_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 TMUX = "/usr/bin/tmux"
@@ -107,12 +107,12 @@ def terminate_server(server: dict, proc_root: Path = Path("/proc"), run=subproce
 
 
 def test_a_redrawing_app_leaves_after_its_server_is_terminated(tmp_path):
-    socket = f"pantheon-test-orphan-{os.getpid()}"
+    socket = str(tmp_path / "s")                 # short: a socket path has room for 107 characters
     mark = tmp_path / "app.pid"
     script = tmp_path / "busy_app.py"
     script.write_text(APP.format(root=str(ROOT), mark=str(mark)), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k != "TMUX"}
-    tmux = [TMUX, "-L", socket]
+    tmux = [TMUX, "-S", socket]
     app_pid = None
     try:
         subprocess.run([*tmux, "new-session", "-d", "-s", "orphan", "-x", "160", "-y", "45",
@@ -120,8 +120,10 @@ def test_a_redrawing_app_leaves_after_its_server_is_terminated(tmp_path):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True)
         assert _wait(mark.exists, 60), "the app never mounted"
         app_pid = int(mark.read_text())
-        server = int(subprocess.run([*tmux, "display", "-p", "#{pid}"], env=env,
-                                    capture_output=True, text=True, timeout=10).stdout)
+        app = {"msys_pid": app_pid, "winpid": int(Path(f"/proc/{app_pid}/winpid").read_text())}
+        server = kill_guard.claim_own_server(TMUX, socket, env)     # the guard refuses to end either
+        assert server, "the private server did not answer"          # one without these claims
+        assert kill_guard.claim_under_server(server, app), "the app is not under its server"
         winpid = int(Path(f"/proc/{server}/winpid").read_text())
         time.sleep(2)                                   # let it redraw for a while first
         assert terminate_server({"msys_pid": server, "winpid": winpid}), "the server died early"
@@ -130,7 +132,6 @@ def test_a_redrawing_app_leaves_after_its_server_is_terminated(tmp_path):
         assert _wait(lambda: not _alive(app_pid), 20), (
             f"app {app_pid} outlived its tmux server: the orphan watch never fired")
     finally:
-        if app_pid and _alive(app_pid):
-            os.kill(app_pid, signal.SIGKILL)
+        kill_guard.end_if_ours(app_pid)
         subprocess.run([*tmux, "kill-server"], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=30)

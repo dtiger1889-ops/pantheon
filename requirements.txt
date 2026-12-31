@@ -3,5 +3,6 @@
 textual==8.2.8
 python-frontmatter==1.3.0
 pytest==8.4.2          # 8.x, not 9.x: pytest-textual-snapshot's syrupy pins pytest<9
-libtmux==0.62.0        # tests/test_launcher_tmux.py: real tmux, throwaway socket
+pytest-xdist==3.9.0    # a full test run is split over up to 8 workers (tests/conftest.py)
+libtmux==0.62.0       # tests/test_launcher_tmux.py: real tmux, throwaway socket
 pytest-textual-snapshot==1.1.0   # tests/test_snapshots.py: the four screens, one SVG each

@@ -15,7 +15,7 @@ Every `probe_seconds` it asks tmux `list-sessions`:
     so a handle leak shows up as a rising series across the day.
   - timed out: one miss. `freeze_after_misses` misses in a row: capture, then one more probe. An
     answer there is a stall (folder renamed `stall-*`, alert, nothing ended). Still no answer is a
-    freeze: storm guard, alert, end the server (`taskkill //F //T`), restart and resume
+    freeze: storm guard, alert, end the server and what runs under it, restart and resume
     (`fullrestart.run_after_freeze`), alert the result.
   - could not start the process (fork failed): a low-memory signal, not a miss.
   - a stop marker (`stop_requested`, written by `pantheon/stop.py`) younger than 10 minutes: the
@@ -45,6 +45,7 @@ from typing import Callable, Optional
 from .. import config as config_mod
 from .. import fullrestart
 from .. import tmuxctl
+from .. import winproc
 from ..notify import channels
 from . import capture as capture_mod
 from . import sample as sample_mod
@@ -71,6 +72,8 @@ STOPPING = "stopping"
 
 TASKKILL = "C:/Windows/System32/taskkill.exe"
 KILL_TIMEOUT_SECONDS = 30
+NATIVE_AGENTS = {"claude.exe", "codex.exe"}     # what `_end_native_agents` may end, nothing else
+NATIVE_WAIT_SECONDS = 5
 LAUNCH_TIMEOUT_SECONDS = 120
 PLANNED_EVERY_SECONDS = 6 * 3600
 PLANNED_BACKOFF_WINDOW_SECONDS = 3600
@@ -233,6 +236,10 @@ def _default_spawn(argv: list[str], timeout: float, env: Optional[dict] = None) 
     """Every outside program the watcher runs: null input, output captured, capped in time."""
     return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           timeout=timeout, env=env, check=False)
+
+
+def _no_signal(pid: int, _sig: int) -> None:
+    raise ProcessLookupError(f"{pid} is not proven to be the saved server")
 
 
 def _default_alive(pid: int) -> bool:
@@ -420,8 +427,15 @@ class Watcher:
             return
         if not on and not self.state.get("freeze_log_pid"):
             return
-        did = server_log_mod.freeze_toggle(self.state, sample_mod.read_server(self.cfg).get("msys_pid"),
-                                           on, kill=self.kill, proc_root=self.proc_root)
+        from .. import stop as stop_mod       # stop.py imports this module
+        server = sample_mod.read_server(self.cfg)
+        saved = {"msys_pid": server.get("msys_pid") or 0, "winpid": server.get("winpid") or 0,
+                 "created": server.get("created")}
+        # SIGUSR2 ends a program that does not expect it: sent only to the saved server itself.
+        with stop_mod.proven(saved, Path(self.proc_root)) as same:
+            did = server_log_mod.freeze_toggle(self.state, server.get("msys_pid"), on,
+                                               kill=self.kill if same else _no_signal,
+                                               proc_root=self.proc_root)
         if did:
             log.info("tmux log while not answering: %s (%s)", did, self.state.get("freeze_log"))
         self.save_state()
@@ -1004,7 +1018,14 @@ class Watcher:
         # 4. end the server and everything under it
         if self.stopping():
             return
-        self.end_server(server)
+        if not self.end_server(server) and final != NO_SERVER:
+            # The frozen server is still there: a restart beside it would only hang on it, and the
+            # conversations it would reopen may still be running.
+            self.alert("Pantheon is still frozen", "Pantheon could not end its frozen tmux server, "
+                       "so nothing was restarted. Details saved.")
+            self.left_frozen = True
+            self.save_state()
+            return
         # 5. restart and resume -- unless a stop was asked for while the server was being ended
         if self.stopping():
             return
@@ -1038,37 +1059,119 @@ class Watcher:
         self.freeze_log(False)
         self.healthy()
 
-    def end_server(self, server: dict) -> None:
-        """`taskkill //F //T //PID <winpid>`: the whole tree goes (doubled slashes stop MSYS2
-        rewriting the flags). Without a known Windows pid, the MSYS2 pid gets SIGKILL instead.
+    def end_server(self, server: dict) -> bool:
+        """End the server, then every process under it, one Windows pid at a time. True when the
+        saved server is gone afterwards, whoever ended it; False when it may still be running.
 
-        The pids are saved ones: when the server died in the meantime Windows may have given its
-        number to an unrelated program, so nothing is ended unless `/proc/<msys pid>/winpid`
-        still reads the saved Windows pid."""
+        Never a tree kill (`//T`): Windows follows saved parent numbers, which it reuses, so a
+        stranger's program can count as a child. The list comes from /proc instead, and
+        `stop.force_end` holds each process open while it checks and ends it. Native programs
+        started by native programs are not in /proc; `_end_native_agents` deals with those.
+
+        The server's pids are saved ones: when it died in the meantime its numbers may belong to
+        an unrelated program, so nothing is ended unless `/proc/<msys pid>/winpid` still reads the
+        saved Windows pid. When none was saved, nothing proves which process it was, and the
+        program's name is no proof: nothing is ended."""
+        from .. import stop as stop_mod       # stop.py imports this module
+        proc_root = Path(self.proc_root)
         winpid, msys_pid = server.get("winpid"), server.get("msys_pid")
-        if winpid and sample_mod.winpid_of(msys_pid, self.proc_root) != winpid:
+        if not msys_pid or not winpid:
+            log.error("the server's own process is not known; it could not be ended")
+            return False
+        msys_pid = int(msys_pid)
+        table = stop_mod.scan(proc_root)
+        proc = {"msys_pid": msys_pid, "winpid": winpid, "name": "tmux", "created": server.get("created")}
+        if msys_pid not in table or not stop_mod.is_alive(proc, proc_root):
             log.warning("the saved server (msys %s, windows %s) is gone; nothing to end", msys_pid, winpid)
-            return
-        if winpid:
-            exe = TASKKILL if os.path.exists(TASKKILL) else "taskkill"
+            return True
+        server_held = None
+        if stop_mod.real_proc(proc_root):
+            server_held = winproc.hold(winpid)
+            if server_held is None or server_held.created != proc["created"]:
+                if server_held is not None:
+                    server_held.close()
+                log.warning("windows %s could not be proven to be the saved server; nothing ended", winpid)
+                return False
+        me = os.getpid()
+        mine = {me, *stop_mod.ancestors(me, table, stop_at=[msys_pid])}
+        found = stop_mod._descendants([msys_pid], stop_mod._children(table), skip={msys_pid}, prune=mine)
+        entries = [stop_mod._proc(pid, table, proc_root) for pid in sorted(found)]
+        natives = []
+        if stop_mod.real_proc(proc_root):                   # read while their parents are still there
+            natives = self._native_agents([proc, *entries], {table[p][1] for p in mine if p in table},
+                                          {row[1] for row in table.values()})
+
+        def spawn(argv):
+            return self.spawn(argv, KILL_TIMEOUT_SECONDS)
+        try:
+            stop_mod.force_end(proc, spawn, proc_root)      # first: a dead server starts nothing new
+            for entry in entries:
+                stop_mod.force_end(entry, spawn, proc_root)
+            for entry in stop_mod.rescan(entries, proc, True, proc_root, me):     # born meanwhile
+                stop_mod.force_end(entry, spawn, proc_root)
+            self._end_native_agents(natives, spawn)
+        finally:
+            for held in [*natives, server_held]:
+                if held is not None:
+                    held.close()
+        waited = 0
+        while self.alive(msys_pid) and waited < 10:
+            self.sleep(1.0)
+            waited += 1
+        return not self.alive(msys_pid)
+
+    def _native_agents(self, procs: list[dict], keep_out: set, in_proc: set) -> list:
+        """The Claude and Codex programs running under `procs` that /proc does not show (npm's
+        `codex` is a node program that starts codex.exe), each held open. One that outlived the
+        server would still be writing the conversation the restart is about to reopen. Any other
+        native program there is left to exit by itself."""
+        roots = []
+        try:
+            for proc in procs:
+                held = winproc.hold(proc["winpid"])
+                if held is None:
+                    continue
+                if held.created == proc.get("created"):
+                    roots.append(held)
+                else:
+                    held.close()
+            agents = []
+            for held in winproc.below(roots, keep_out):
+                if held.name.lower() in NATIVE_AGENTS and held.pid not in in_proc:
+                    agents.append(held)
+                else:
+                    held.close()
+            return agents
+        except OSError as exc:
+            log.warning("could not list the native programs under the server: %s", exc)
+            return []
+        finally:
+            for held in roots:
+                held.close()
+
+    def _end_native_agents(self, natives: list, spawn: Callable) -> None:
+        """Give them a moment to leave with their parents, then end each one still running. They
+        have been held open since they were listed, so each number is still theirs."""
+        waited = 0
+        while any(h.alive() for h in natives) and waited < NATIVE_WAIT_SECONDS:
+            self.sleep(1.0)
+            waited += 1
+        for held in natives:
+            if not held.alive():
+                continue
+            log.warning("%s (%s) outlived the server; ending it", held.pid, held.name)
             try:
-                cp = self.spawn([exe, "//F", "//T", "//PID", str(winpid)], KILL_TIMEOUT_SECONDS)
-                log.info("taskkill exit %s: %s", cp.returncode, (cp.stdout or cp.stderr or "").strip()[:300])
+                spawn([TASKKILL if os.path.exists(TASKKILL) else "taskkill", "//F", "//PID", str(held.pid)])
             except Exception as exc:
-                log.error("taskkill failed: %s", exc)
-        elif msys_pid:
-            try:
-                self.kill(int(msys_pid), signal.SIGKILL)
-            except (OSError, ValueError) as exc:
-                log.error("could not end the server: %s", exc)
-        else:
-            log.error("the server's pid is not known; it could not be ended")
-            return
-        if msys_pid:
-            waited = 0
-            while self.alive(int(msys_pid)) and waited < 10:
-                self.sleep(1.0)
-                waited += 1
+                log.error("taskkill %s failed: %s", held.pid, exc)
+        waited = 0
+        while any(h.alive() for h in natives) and waited < NATIVE_WAIT_SECONDS:
+            self.sleep(1.0)
+            waited += 1
+        for held in natives:
+            if held.alive():
+                log.error("%s (%s) is still running after its forced end; its conversation may be "
+                          "open twice after the restart", held.pid, held.name)
 
     # ------------------------------------------------------------------ the loop
 

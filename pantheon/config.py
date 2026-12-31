@@ -639,8 +639,14 @@ class Config:
 
     def health_settings(self) -> Health:
         """`self.health` (the raw `[health]` TOML dict) as a typed `Health` with every
-        default filled in -- same pattern as `notify_settings()`."""
-        return Health.from_dict(self.health)
+        default filled in -- same pattern as `notify_settings()`.
+
+        `PANTHEON_AUTO_RESTART=off` in the environment beats the file: a throwaway test deck must
+        never answer a freeze (which a busy PC can fake) by force-ending a process tree."""
+        settings = Health.from_dict(self.health)
+        if os.environ.get("PANTHEON_AUTO_RESTART", "").strip().lower() == "off":
+            settings = dataclasses.replace(settings, auto_restart=False, planned_restart=False)
+        return settings
 
     def appearance_settings(self) -> Appearance:
         """`self.appearance` (the raw TOML dict) as a typed `Appearance` with every default

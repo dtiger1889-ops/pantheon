@@ -18,15 +18,15 @@ Not libtmux's own `server` fixture: its `config_file` fixture writes a `~/.tmux.
 """
 from __future__ import annotations
 
-import re
 import subprocess
 import time
 
 import pytest
 
+from tests import kill_guard
 from tests.tmux_harness import (  # noqa: F401  (fixtures are used by name)
-    LAUNCHER, ROOT, SESSION, TMUX, Launcher, _tmux_exe, _tmux_reachable, launcher, started,
-    wait_until,
+    LAUNCHER, PANES_AND_SERVER, ROOT, SESSION, TMUX, Launcher, _tmux_exe, _tmux_reachable,
+    end_survivors, launcher, pane_processes, started, wait_until, with_setting,
 )
 
 pytestmark = [
@@ -69,6 +69,17 @@ def test_the_server_it_starts_leaves_an_exit_record_when_it_ends(started):
     assert str(row["msys_pid"]) == pid and row["exit_code"] == 0 and row["signal"] is None
 
 
+def _own_config(launcher, tmp_path, table: str, key: str, value: str) -> None:
+    """Give this test's deck its own copy of the checkout's pantheon.toml with one setting changed;
+    a second call changes one more. Never the file itself: other tests and anything else run from
+    this checkout read it."""
+    copy = tmp_path / "pantheon.toml"
+    live = copy if copy.exists() else ROOT / "pantheon.toml"
+    copy.write_text(with_setting(live.read_text(encoding="utf-8") if live.exists() else "",
+                                 table, key, value), encoding="utf-8", newline="")
+    launcher.env["PANTHEON_CONFIG"] = str(copy)
+
+
 def _new_window_browser(launcher, out) -> str:
     """$BROWSER as a program in a brand-new window sees it."""
     launcher.tmux("new-window", "-d", "-t", f"{SESSION}:", f"printf '[%s]' \"$BROWSER\" > '{out}'")
@@ -95,25 +106,11 @@ def test_a_new_window_in_session_0_cannot_open_an_invisible_browser(launcher, tm
     assert _new_window_browser(launcher, tmp_path / "running") == expected
 
 
-def _with_server_log_on(text: str) -> str:
-    """The live config's text with `[health] server_log = true`, whether or not it has a [health]
-    table or that key already (a second [health] table would not parse)."""
-    if re.search(r"(?m)^\s*server_log\s*=", text):
-        return re.sub(r"(?m)^(\s*)server_log\s*=.*$", r"\1server_log = true", text)
-    if re.search(r"(?m)^\[health\]\s*$", text):
-        return re.sub(r"(?m)^\[health\]\s*$", "[health]\nserver_log = true", text, count=1)
-    return text + "\n[health]\nserver_log = true\n"
-
-
 def test_server_log_switched_on_keeps_its_own_log_in_the_health_folder(launcher, tmp_path):
     """The server-exit log, opt-in: with `[health] server_log = true` the launcher
     starts the server with tmux's -v from the session's health folder. The setting goes in a copy
     named by PANTHEON_CONFIG, so a killed run never leaves the live pantheon.toml logging."""
-    live = ROOT / "pantheon.toml"
-    copy = tmp_path / "pantheon.toml"
-    copy.write_text(_with_server_log_on(live.read_text(encoding="utf-8") if live.exists() else ""),
-                    encoding="utf-8", newline="")
-    launcher.env["PANTHEON_CONFIG"] = str(copy)
+    _own_config(launcher, tmp_path, "health", "server_log", "true")
     launcher.run("--no-attach")
     folder = launcher.state_dir / "health" / SESSION / "tmux-log"
     wait_until(lambda: list(folder.glob("tmux-server-*.log")), "the server wrote no log of its own")
@@ -143,24 +140,16 @@ def test_two_voice_windows_from_racing_launches_end_as_one(launcher):
     assert [w for w in left.split("\n") if w.endswith(" VOICE")] == [oldest]
 
 
-def test_health_switched_off_starts_the_server_without_its_log(launcher):
+def test_health_switched_off_starts_the_server_without_its_log(launcher, tmp_path):
     """With `[health] enabled = false` no watcher
     runs to cap tmux's -v log, so the launcher must not turn that log on."""
-    toml_path = ROOT / "pantheon.toml"
-    original = toml_path.read_bytes() if toml_path.exists() else None   # byte-exact, as above
-    try:
-        text = (original.decode("utf-8") if original else "") + "\n[health]\nenabled = false\n"
-        toml_path.write_text(text, encoding="utf-8", newline="")
-        launcher.run("--no-attach")
-        wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
-        folder = launcher.state_dir / "health" / SESSION / "tmux-log"
-        assert not list(folder.glob("tmux-server-*.log")), "the server logged with the watcher off"
-        assert not list(ROOT.glob("tmux-server-*.log")), "a server log landed in the checkout"
-    finally:
-        if original is not None:
-            toml_path.write_bytes(original)
-        else:
-            toml_path.unlink(missing_ok=True)
+    _own_config(launcher, tmp_path, "health", "server_log", "true")      # asked for, and still off
+    _own_config(launcher, tmp_path, "health", "enabled", "false")
+    launcher.run("--no-attach")
+    wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
+    folder = launcher.state_dir / "health" / SESSION / "tmux-log"
+    assert not list(folder.glob("tmux-server-*.log")), "the server logged with the watcher off"
+    assert not list(ROOT.glob("tmux-server-*.log")), "a server log landed in the checkout"
 
 
 def test_attaching_lands_on_the_deck_window(started):
@@ -225,23 +214,13 @@ def test_the_back_to_deck_key_is_bound_root_table_no_prefix(started):
 def test_the_back_to_deck_key_follows_pantheon_toml(launcher, tmp_path):
     """A different `[keys] back_to_deck` value in pantheon.toml changes which key tmux binds --
     proves the launcher actually reads the config rather than hard-coding F12."""
-    toml_path = ROOT / "pantheon.toml"
-    # Byte-exact read/write (`newline=""`): this is a real, tracked file -- restoring it must not introduce a CRLF/LF churn the next `git status` would see.
-    original = toml_path.read_bytes() if toml_path.exists() else None
-    try:
-        text = (original.decode("utf-8") if original else "") + '\n[keys]\nback_to_deck = "F9"\n'
-        toml_path.write_text(text, encoding="utf-8", newline="")
-        launcher.run("--no-attach")
-        wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
-        cp = launcher.tmux("list-keys", "-T", "root")
-        lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
-        assert any(ln.startswith("bind-key -T root F9") and "select-window -t :=DECK" in ln for ln in lines), \
-            f"F9 was not bound after [keys] back_to_deck = F9: {lines}"
-    finally:
-        if original is not None:
-            toml_path.write_bytes(original)
-        else:
-            toml_path.unlink(missing_ok=True)
+    _own_config(launcher, tmp_path, "keys", "back_to_deck", '"F9"')
+    launcher.run("--no-attach")
+    wait_until(lambda: len(launcher.windows()) >= 2, "the deck windows (DECK, BUDGET) never appeared")
+    cp = launcher.tmux("list-keys", "-T", "root")
+    lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
+    assert any(ln.startswith("bind-key -T root F9") and "select-window -t :=DECK" in ln for ln in lines), \
+        f"F9 was not bound after [keys] back_to_deck = F9: {lines}"
 
 
 def test_window_names_are_uppercase_role_labels_not_program_paths(started):
@@ -384,7 +363,7 @@ def test_a_fresh_start_opens_queue_only_when_the_budget_switch_says_so(launcher)
 def test_a_fresh_start_leaves_queue_closed_with_the_switch_off(launcher):
     launcher.env.pop("PANTHEON_QUEUE", None)
     switch = launcher.state_dir / "hud_switches.json"
-    switch.write_text('{"ccusage": true, "queue": false}\n', encoding="utf-8")
+    switch.write_text('{"ccusage": false, "queue": false}\n', encoding="utf-8")
     launcher.run("--no-attach")
     names = _deck_names(launcher)
     time.sleep(1.0)   # the launcher has returned; nothing opens QUEUE later either
@@ -563,9 +542,13 @@ def test_pty_attach_hangs_up_its_client_when_script_dies(launcher):
     _new_session(launcher, "ghost")
     _pty_attach_in_outer_pane(launcher, "attach", "-t", "ghost")
     wait_until(lambda: launcher.clients(), "pty-attach never attached")
-    script_pid = subprocess.run([TMUX, "-S", launcher.outer_socket, "display-message", "-p",
-                                 "-t", "pa", "#{pane_pid}"], env=launcher.env, text=True,
-                                capture_output=True, timeout=30).stdout.strip()
-    subprocess.run(["kill", "-9", script_pid], timeout=30)
+    line = subprocess.run([TMUX, "-S", launcher.outer_socket, "display-message", "-p",
+                           "-t", "pa", PANES_AND_SERVER], env=launcher.env, text=True,
+                          capture_output=True, timeout=30).stdout.strip()
+    script_pid = int(line.split()[0])
+    script = [p for p in pane_processes([line]) if p["msys_pid"] == script_pid]
+    server = kill_guard.claim_own_server(TMUX, launcher.outer_socket, launcher.env)
+    assert script and kill_guard.claim_under_server(server, script[0]), f"not our pane: {line!r}"
+    assert end_survivors(script) == [script_pid], f"the pane's script was not found: {line!r}"
     wait_until(lambda: not launcher.clients(), "the client outlived its script (ghost)")
     assert launcher.tmux("has-session", "-t", "ghost").returncode == 0, "the server went down"

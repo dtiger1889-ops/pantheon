@@ -24,13 +24,14 @@ window linked into a session that is not Pantheon's is left alone (`kept_linked`
 is ended only when no other session shares it.
 
 Identity: a process is "the same one" only while `/proc/<msys pid>/winpid` still reads the
-Windows pid recorded for it. Residual race, accepted: between that check and the `taskkill`
-call a process can exit and Windows can reuse its pid for a new process. The check runs
-immediately before each single-pid call, which keeps that window to one process start.
+Windows pid recorded for it and Windows gives the start time recorded for it. It is held open
+through the check and the `taskkill` call (pantheon/winproc.py), so its number cannot pass to a
+new process in between.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -41,12 +42,13 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import Callable, Iterable, Iterator, NamedTuple, Optional
 
 from . import assistant as assistant_mod
 from . import config as config_mod
 from . import fullrestart as full_mod
 from . import tmuxctl
+from . import winproc
 from .health import watch as watch_mod
 from .models import AgentState
 
@@ -666,9 +668,13 @@ def _read(path: Path) -> str:
         return ""
 
 
+class _Table(dict):
+    at: Optional[int] = None
+
+
 def scan(proc_root: Path = Path("/proc")) -> dict[int, tuple[int, int, str]]:
-    """{msys_pid: (ppid, winpid, name)} from one pass over /proc."""
-    table = {}
+    """{msys_pid: (ppid, winpid, name)} from one pass over /proc, and when that pass ended (`at`)."""
+    table = _Table()
     try:
         entries = list(Path(proc_root).iterdir())
     except OSError:
@@ -685,6 +691,7 @@ def scan(proc_root: Path = Path("/proc")) -> dict[int, tuple[int, int, str]]:
             continue
         name = _read(entry / "exename").strip().replace("\\", "/").rsplit("/", 1)[-1]
         table[int(entry.name)] = (ppid, winpid, name)
+    table.at = winproc.now()
     return table
 
 
@@ -710,9 +717,24 @@ def start_time(msys_pid: int, proc_root: Path = Path("/proc")) -> Optional[int]:
         return None
 
 
-def _proc(pid: int, table: dict) -> dict:
+def real_proc(proc_root: Path) -> bool:
+    """Whether `proc_root` is this PC's own process list; in a made-up one no number means anything
+    to Windows."""
+    return Path(proc_root) == Path("/proc")
+
+
+def _proc(pid: int, table: dict, proc_root: Path) -> dict:
+    """The record kept of a process: its two numbers, its name and when Windows started it. The
+    start time is what tells it from a later process that gets both numbers. One that started after
+    `table` was read is that later process already: it is recorded without a start time, which
+    `proven` never accepts."""
     _ppid, winpid, name = table[pid]
-    return {"msys_pid": pid, "winpid": winpid, "name": name}
+    out = {"msys_pid": pid, "winpid": winpid, "name": name}
+    created = winproc.created(winpid) if real_proc(proc_root) else None
+    read_at = getattr(table, "at", None)
+    if created is not None and (read_at is None or created <= read_at):
+        out["created"] = created
+    return out
 
 
 def _children(table: dict) -> dict[int, list[int]]:
@@ -763,7 +785,7 @@ def watcher_proc(cfg: config_mod.Config, table: dict, proc_root: Path = Path("/p
         return None
     if pid not in table or WATCHER_MODULE not in _cmdline(pid, proc_root):
         return None
-    return _proc(pid, table)
+    return _proc(pid, table, proc_root)
 
 
 class Manifest(NamedTuple):
@@ -787,7 +809,7 @@ def manifest(cfg: config_mod.Config, ends: bool, run: Optional[Callable] = None,
     own = own_sessions(cfg, run) if own is None else own
     spid = server_pid(cfg, run, own) if own else None
     mine = {me, *ancestors(me, table, stop_at=[spid] if spid else [])}
-    server = _proc(spid, table) if spid in table and spid not in mine else None
+    server = _proc(spid, table, proc_root) if spid in table and spid not in mine else None
     linked_info = linked_windows(cfg, run, own)
     if linked_info is None:
         return Manifest([], server, [], [], [WINDOWS_UNKNOWN])
@@ -799,7 +821,8 @@ def manifest(cfg: config_mod.Config, ends: bool, run: Optional[Callable] = None,
     if ends and spid in table:
         found |= _descendants(kids.get(spid, []), kids, set(), mine | linked)
     found.discard(spid)
-    return Manifest([_proc(p, table) for p in sorted(found)], server, kept_linked, sorted(linked), [])
+    return Manifest([_proc(p, table, proc_root) for p in sorted(found)], server, kept_linked,
+                    sorted(linked), [])
 
 
 def _exit_record(server: Optional[dict], table: dict, proc_root: Path) -> Optional[dict]:
@@ -808,7 +831,7 @@ def _exit_record(server: Optional[dict], table: dict, proc_root: Path) -> Option
         return None
     ppid = table.get(server["msys_pid"], (0, 0, ""))[0]
     if ppid in table and EXIT_RECORD_NAME in _cmdline(ppid, proc_root):
-        return _proc(ppid, table)
+        return _proc(ppid, table, proc_root)
     return None
 
 
@@ -825,7 +848,12 @@ def rescan(entries: list[dict], server: Optional[dict], server_root: bool, proc_
 
     def same(proc: dict) -> bool:
         pid = proc["msys_pid"]
-        return pid not in table or table[pid][1] == proc["winpid"]
+        if pid not in table:
+            return True
+        if table[pid][1] != proc["winpid"]:
+            return False
+        now = winproc.created(proc["winpid"]) if real_proc(proc_root) else None
+        return now is None or now == proc.get("created")       # None: it is on its way out
     targets = {e["msys_pid"] for e in entries if same(e)}
     if server and server_root and same(server):
         targets.add(spid)
@@ -840,7 +868,7 @@ def rescan(entries: list[dict], server: Optional[dict], server_root: bool, proc_
             if cur in blocked:
                 break
             if cur in targets:
-                out.append(_proc(pid, table))
+                out.append(_proc(pid, table, proc_root))
                 break
             if cur not in table:
                 break
@@ -868,7 +896,7 @@ def coverage(listed: Iterable[int], since: Optional[int], proc_root: Path, me: i
             continue
         started = start_time(pid, proc_root)
         if started is not None and started >= since:
-            out.append(_proc(pid, table))
+            out.append(_proc(pid, table, proc_root))
     return out
 
 
@@ -881,17 +909,39 @@ def _taskkill() -> str:
     return TASKKILL if os.path.exists(TASKKILL) else "taskkill"
 
 
+@contextlib.contextmanager
+def proven(proc: dict, proc_root: Path) -> Iterator[bool]:
+    """Whether `proc` is still the process it was recorded from, by both numbers and its start
+    time. It is held open inside the `with`, so a signal or taskkill sent there reaches it and
+    nothing else."""
+    held, same = None, is_alive(proc, proc_root)
+    try:
+        if same and real_proc(proc_root):
+            held = winproc.hold(proc["winpid"])
+            same = held is not None and held.created == proc.get("created") and is_alive(proc, proc_root)
+        yield same
+    finally:
+        if held is not None:
+            held.close()
+
+
 def force_end(proc: dict, spawn: Callable, proc_root: Path) -> bool:
-    """One process, by its own Windows pid, after an identity check right before the call. No
-    `//T`: children nobody verified are never ended by a tree kill. False = it was already gone
-    (or its pid now belongs to another process) and nothing was sent."""
+    """One process, by its own Windows pid. No `//T`: children nobody verified are never ended by a
+    tree kill. The process is held open from before its identity check until taskkill is done, so
+    Windows cannot give the number to another program in between. False = it was already gone, its
+    numbers belong to another process, or it could not be held; nothing was sent."""
     if not is_alive(proc, proc_root):
         return False
-    try:
-        cp = spawn([_taskkill(), "//F", "//PID", str(proc["winpid"])])
-        log.info("taskkill %s (%s): exit %s", proc["winpid"], proc["name"], getattr(cp, "returncode", "?"))
-    except Exception as exc:
-        log.error("taskkill %s failed: %s", proc["winpid"], exc)
+    with proven(proc, proc_root) as same:
+        if not same:
+            log.warning("%s (%s) could not be proven to be the same process; left alone",
+                        proc["winpid"], proc["name"])
+            return False
+        try:
+            cp = spawn([_taskkill(), "//F", "//PID", str(proc["winpid"])])
+            log.info("taskkill %s (%s): exit %s", proc["winpid"], proc["name"], getattr(cp, "returncode", "?"))
+        except Exception as exc:
+            log.error("taskkill %s failed: %s", proc["winpid"], exc)
     return True
 
 
@@ -997,7 +1047,7 @@ def capture_watcher(cfg: config_mod.Config, table: dict,
     if watcher is None:
         return None, []
     kids = _children(table)
-    return watcher, [_proc(p, table) for p in sorted(_descendants(kids.get(watcher["msys_pid"], []),
+    return watcher, [_proc(p, table, proc_root) for p in sorted(_descendants(kids.get(watcher["msys_pid"], []),
                                                                   kids, set(), set()))]
 
 
@@ -1009,10 +1059,12 @@ def end_watcher(watcher: Optional[dict], kill: Callable, spawn: Callable,
         return "not running"
     if not is_alive(watcher, proc_root):
         return "ended"
-    try:
-        kill(watcher["msys_pid"], signal.SIGTERM)
-    except OSError as exc:
-        log.warning("could not signal the watcher: %s", exc)
+    with proven(watcher, proc_root) as same:
+        if same:
+            try:
+                kill(watcher["msys_pid"], signal.SIGTERM)
+            except OSError as exc:
+                log.warning("could not signal the watcher: %s", exc)
     _wait_gone([watcher], WATCHER_WAIT_SECONDS, sleep, clock, proc_root)
     if not is_alive(watcher, proc_root):
         return "ended"
@@ -1036,8 +1088,7 @@ def end_empty_server(cfg: config_mod.Config, server: dict, run: Callable, spawn:
     _wait_gone([server], RECHECK_SECONDS, sleep, clock, proc_root)
     if not is_alive(server, proc_root):
         return "ended"
-    force_end(server, spawn, proc_root)
-    return "forced"
+    return "forced" if force_end(server, spawn, proc_root) else "not ended"
 
 
 def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, kill: Callable = os.kill,

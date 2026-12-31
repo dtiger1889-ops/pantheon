@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from pantheon import stop
+from tests import kill_guard
 
 libtmux = pytest.importorskip("libtmux")
 
@@ -52,35 +55,82 @@ def _tmux_reachable() -> bool:
 TMUX = _tmux_exe()
 
 
+# Every Launcher alive in this process, so `wait_until` can fail fast when a deck crashed.
+_LIVE: list = []
+DECK_CRASH = "pantheon.deck exited - details in state/pantheon.log"
+
+
+def _crashed_deck() -> str:
+    """The DECK window's text when a live throwaway deck's app has exited, else "".
+
+    bin/pantheon's crash wrapper keeps the window open (it is never `pane_dead`) and prints
+    DECK_CRASH, so that line is the sign; without this check a test waits out its whole timeout."""
+    for lab in list(_LIVE):
+        text = lab.capture(f"{SESSION}:DECK")
+        if DECK_CRASH in text:
+            return text
+    return ""
+
+
 def wait_until(predicate, message: str, timeout: float = 60.0, interval: float = 0.5):
     deadline = time.monotonic() + timeout
+    next_crash_check = time.monotonic() + 2.0
     while True:
         value = predicate()
         if value:
             return value
-        if time.monotonic() > deadline:
+        now = time.monotonic()
+        if now > deadline:
             raise AssertionError(f"timed out waiting: {message}")
+        if _LIVE and now >= next_crash_check:
+            next_crash_check = now + 2.0
+            crashed = _crashed_deck()
+            if crashed:
+                raise AssertionError(f"the deck crashed while waiting: {message}\n"
+                                     f"--- DECK window ---\n{crashed.rstrip()}")
         time.sleep(interval)
+
+
+def with_setting(text: str, table: str, key: str, value: str) -> str:
+    """A pantheon.toml's text with `[table] key = value`, whether or not it has that table or key
+    already (a second [table] would not parse)."""
+    head = re.search(rf"(?m)^\[{re.escape(table)}\][ \t]*(?:#.*)?$", text)
+    if head is None:
+        return f"{text}\n[{table}]\n{key} = {value}\n"
+    rest = text[head.end():]
+    end = re.search(r"(?m)^\[", rest)
+    body, after = (rest[:end.start()], rest[end.start():]) if end else (rest, "")
+    body = re.sub(rf"(?m)^[ \t]*{re.escape(key)}[ \t]*=.*\n?", "", body)
+    return f"{text[:head.end()]}\n{key} = {value}{body}{after}"
 
 
 PROC = Path("/proc")
 
 
-def pane_processes(pane_pids, proc_root: Path = PROC) -> list[dict]:
+PANES_AND_SERVER = "#{pane_pid} #{pid}"
+
+
+def pane_processes(lines, proc_root: Path = PROC) -> list[dict]:
     """Every process in the panes' own trees right now, each with its MSYS2 pid and its Windows
-    pid (`{"msys_pid", "winpid", "name"}`). A pane pid with no readable `/proc/<pid>/winpid` is
-    dropped: the raw number is never used in its place."""
+    pid (`{"msys_pid", "winpid", "name"}`). `lines` is tmux's answer to PANES_AND_SERVER, one
+    "<pane pid> <server pid>" each. A pane counts only while it is a child of that server and has a
+    readable `/proc/<pid>/winpid`: the raw number is never used on its own."""
     table = stop.scan(proc_root)
-    roots = [int(raw) for raw in pane_pids if raw.isdigit() and int(raw) in table]
+    pairs = [[int(raw) for raw in line.split()] for line in lines
+             if len(line.split()) == 2 and line.replace(" ", "").isdigit()]
+    roots = [pane for pane, server in pairs if pane in table and table[pane][0] == server]
     own = {os.getpid()}
     found = stop._descendants(roots, stop._children(table), skip=own, prune=own)
-    return [stop._proc(pid, table) for pid in sorted(found)]
+    return [stop._proc(pid, table, proc_root) for pid in sorted(found)]
 
 
 def end_survivors(recorded, proc_root: Path = PROC, kill=os.kill) -> list[int]:
     """End each recorded process that outlived its server, one at a time, right after checking it
-    is still the same process. It signals the MSYS2 pid and never calls taskkill: an MSYS2 signal
-    cannot reach a native Windows program, whatever its number. Returns the MSYS2 pids ended."""
+    is still the same process. It signals the MSYS2 pid and never hands it to taskkill, which would
+    take it for a Windows pid. That does not make a wrong number harmless: a signal does end a
+    Windows program that MSYS2 started. What keeps it to the test's own processes is the check here
+    and the claim made while the server was up, without which os.kill refuses. Returns the MSYS2
+    pids ended."""
     ended = []
     for proc in recorded:
         if not stop.is_alive(proc, proc_root):
@@ -107,6 +157,10 @@ class Launcher:
         self.state_dir.mkdir(exist_ok=True)
         self.env = dict(os.environ)
         self.env.pop("TMUX", None)
+        # A parallel test worker has COLUMNS=80 and LINES=24 set, and Textual believes them over its
+        # own window: the deck would stay in its narrow phone layout at any size.
+        self.env.pop("COLUMNS", None)
+        self.env.pop("LINES", None)
         self.env["TMUX_TMPDIR"] = str(self.tmpdir)
         self.env["PANTHEON_SESSION"] = SESSION
         # The throwaway deck's apps write their log and their events here, never into the live
@@ -115,7 +169,21 @@ class Launcher:
         # No Assistant on the throwaway deck: it is a real Claude, and one outlived its server.
         # `assistant_settings()` in pantheon/config.py honours this.
         self.env["PANTHEON_ASSISTANT"] = "off"
+        # No real ccusage either: it would read every Claude log on the machine
+        # (pantheon/hud/switches.py `ccusage_on` honours this).
+        self.env["PANTHEON_CCUSAGE"] = "off"
+        # Its freeze watcher may look and report, never force-end a process tree and restart: a
+        # busy PC can make a healthy server miss its probes (`health_settings()` honours this).
+        self.env["PANTHEON_AUTO_RESTART"] = "off"
+        # And its session list reads no real conversations (pantheon/config.py honours these).
+        self.env["PANTHEON_CLAUDE_HOME"] = str(tmp / "no-claude")
+        self.env["PANTHEON_CODEX_HOME"] = str(tmp / "no-codex")
+        # A worktree has no .venv: start the deck with the Python running these tests
+        # (bin/pantheon reads PANTHEON_PYTHON before its own .venv default).
+        if not (ROOT / ".venv" / "bin" / "python").exists():
+            self.env["PANTHEON_PYTHON"] = sys.executable
         self._runs = 0
+        _LIVE.append(self)
         # The outer server exists only to give attached clients a real terminal: a tmux client
         # needs a tty, so each "client" is a pane on a second, unrelated server running
         # `bin/pantheon` with no arguments -- the real attach path.
@@ -223,15 +291,28 @@ class Launcher:
         # the two number ranges overlap, so it would end whatever unrelated Windows program holds
         # that number. `pane_processes` records each process while its pane is alive;
         # `end_survivors` signals only one that is still the same process.
+        if self in _LIVE:
+            _LIVE.remove(self)
         recorded: list[dict] = []
         for socket in (self.socket, self.outer_socket):
-            cp = subprocess.run([TMUX, "-S", socket, "list-panes", "-a", "-F", "#{pane_pid}"],
+            cp = subprocess.run([TMUX, "-S", socket, "list-panes", "-a", "-F", PANES_AND_SERVER],
                                 env=self.env, capture_output=True, text=True, timeout=10)
             if cp.returncode == 0:
-                recorded += pane_processes(cp.stdout.split())
+                panes = pane_processes(cp.stdout.splitlines())
+                server = kill_guard.claim_own_server(TMUX, socket, self.env)
+                # provable only while the server is up; one that lost its parent is found below
+                recorded += [p for p in panes if kill_guard.claim_under_server(server, p)]
             subprocess.run([TMUX, "-S", socket, "kill-server"], env=self.env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         end_survivors(recorded)
+        # What was no longer, or never, under a pane: a shell that was just starting, the watcher.
+        # Twice, for one started while the first pass looked.
+        for _ in range(2):
+            left = kill_guard.claim_started_in(str(self.tmpdir))
+            for pid in left:
+                kill_guard.end_if_ours(pid)
+            if not left:
+                break
 
     # -- walk helpers ---------------------------------------------------------
     def isolate_home(self) -> Path:

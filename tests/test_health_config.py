@@ -30,6 +30,15 @@ def test_toml_merges_over_the_defaults(tmp_path):
     assert h.command_log is False and h.probe_seconds == 30
 
 
+def test_the_test_lanes_switch_turns_automatic_restarts_off_whatever_the_file_says(monkeypatch):
+    cfg = config.Config(health={"auto_restart": True, "planned_restart": True})
+    monkeypatch.setenv("PANTHEON_AUTO_RESTART", "off")
+    off = cfg.health_settings()
+    assert off.auto_restart is False and off.planned_restart is False and off.enabled is True
+    monkeypatch.delenv("PANTHEON_AUTO_RESTART")
+    assert cfg.health_settings().auto_restart is True
+
+
 def test_pantheon_config_names_another_file(tmp_path, monkeypatch):
     p = tmp_path / "other.toml"
     p.write_text("[health]\nserver_log = true\n", encoding="utf-8")

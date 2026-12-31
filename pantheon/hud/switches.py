@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -84,7 +85,13 @@ def set_switch(cfg, name: str, on: bool) -> dict:
 
 
 def ccusage_on(cfg) -> bool:
-    """True when ccusage may run: the config says so, or the budget window's switch is on."""
+    """True when ccusage may run: the config says so, or the budget window's switch is on.
+
+    `PANTHEON_CCUSAGE=off` in the environment wins over both: the launcher tests set it, because
+    `PANTHEON_STATE_DIR` moves only Pantheon's own files and ccusage would still read every real
+    Claude log on the machine."""
+    if os.environ.get("PANTHEON_CCUSAGE", "").strip().lower() == "off":
+        return False
     return bool(getattr(cfg, "ccusage_enabled", False)) or read(cfg)["ccusage"]
 
 

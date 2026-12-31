@@ -126,6 +126,15 @@ def test_server_pid_is_asked_mapped_and_kept(tmp_path):
     assert rec["msys_pid"] == 77 and rec["winpid"] == 9001
     assert sample.read_server(cfg)["winpid"] == 9001
 
+    # one failed look at the same server keeps its numbers; another server's are never inherited
+    (proc / "winpid").unlink()
+    assert sample.refresh_server(cfg, run=answers, proc_root=str(tmp_path / "proc"))["winpid"] == 9001
+    other = sample.refresh_server(
+        cfg, run=lambda *a, **k: subprocess.CompletedProcess(a, 0, "78\n", ""), proc_root=str(tmp_path / "proc"))
+    assert other["msys_pid"] == 78 and other["winpid"] is None
+    (proc / "winpid").write_text("9001\n")
+    sample.refresh_server(cfg, run=answers, proc_root=str(tmp_path / "proc"))
+
     def frozen(*args, tmux=None, check=False):
         return subprocess.CompletedProcess(args, 124, "", "tmux timed out")
 

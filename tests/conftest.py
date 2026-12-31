@@ -7,14 +7,32 @@ client that hung forever instead of failing; the 5-second cap in `tmuxctl.run` k
 hung client outlives the kill), the clients piled up (five in an hour), and the live server wedged
 -- the deck restart's `kill-session` hung behind them. So every test gets a tmux that answers
 "not available" instantly. A test that genuinely wants the real thing marks itself
-`@pytest.mark.real_tmux` (none do today)."""
+`@pytest.mark.real_tmux`, and tests/kill_guard.py refuses to start tmux for any other."""
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
 
-from pantheon import tmuxctl
+from tests import kill_guard
+
+kill_guard.install()
+
+# pantheon/config.py works out the user's home folder once, as it is imported, and every default that
+# names a real folder (`Config.claude_home`, `codex_home`) hangs off it: so not the real one.
+NO_HOME = "C:/no-such-home-under-test"
+_real_profile = os.environ.get("USERPROFILE")
+os.environ["USERPROFILE"] = NO_HOME
+try:
+    from pantheon import config as _config  # noqa: E402,F401
+finally:
+    if _real_profile is None:
+        del os.environ["USERPROFILE"]
+    else:
+        os.environ["USERPROFILE"] = _real_profile
+
+from pantheon import tmuxctl  # noqa: E402
 
 
 def _no_tmux(*args, tmux=None, check=False):
@@ -26,6 +44,56 @@ def _no_tmux(*args, tmux=None, check=False):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "real_tmux: let this test talk to a real tmux server")
+
+
+@pytest.hookimpl(optionalhook=True)       # pytest-xdist's hook, asked by `-n auto`
+def pytest_xdist_auto_num_workers(config):
+    """Half the cores, 8 at most, for a whole run; none for named tests, where starting the workers
+    costs more than it saves. An explicit `-n <count>` wins over both."""
+    if any(not os.path.isdir(arg.split("::")[0]) for arg in config.args):
+        return 0
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _own_folder(tmp_path_factory):
+    kill_guard.own_folder(tmp_path_factory.getbasetemp())
+
+
+@pytest.fixture(autouse=True)
+def _nothing_foreign_is_ended(request, monkeypatch):
+    """A refused kill fails its test even when the code under test swallowed the error. Only a
+    test marked `real_tmux` may start tmux or the launcher; in any other, the Python programs it
+    starts load the guard too."""
+    real = request.node.get_closest_marker("real_tmux") is not None
+    monkeypatch.setattr(kill_guard, "real_tmux_allowed", real)
+    if not real:
+        guarded = kill_guard.child_env(os.environ)
+        for name in (kill_guard.ENV, "PYTHONPATH"):
+            monkeypatch.setenv(name, guarded[name])
+    refused = kill_guard.refused
+    before = len(refused)
+    yield
+    assert refused[before:] == []
+
+
+@pytest.fixture(scope="session")
+def _empty_home(tmp_path_factory):
+    return tmp_path_factory.mktemp("empty-home")
+
+
+@pytest.fixture(autouse=True)
+def _home_is_never_real(monkeypatch, _empty_home):
+    """The deck's session list falls back to `Path.home()/.claude` and `.codex`. With the real home,
+    every deck test read the user's own conversations: private, and most of the test's run time."""
+    real = os.path.expanduser("~/.gitconfig")
+    if "GIT_CONFIG_GLOBAL" not in os.environ and os.path.exists(real):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", real)     # tests that make commits need its name
+    monkeypatch.setenv("HOME", str(_empty_home))
+    # The checkout's own pantheon.toml names the real folders too; these beat it.
+    monkeypatch.setenv("PANTHEON_CLAUDE_HOME", str(_empty_home / "no-claude"))
+    monkeypatch.setenv("PANTHEON_CODEX_HOME", str(_empty_home / "no-codex"))
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -57,11 +125,11 @@ def _brief_delivery_check_is_off(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _dispatch_memory_is_never_real(monkeypatch, tmp_path):
+def _dispatch_memory_is_never_real(monkeypatch, _empty_home):
     """The Assistant auto-finds Claude Desktop's Dispatch memory under %APPDATA%; tests must not
     see the user's real notes (a test that wants memory passes `[assistant] memory` explicitly)."""
     from pantheon import assistant
-    monkeypatch.setattr(assistant, "DISPATCH_SESSION_ROOTS", [tmp_path / "no-dispatch-here"])
+    monkeypatch.setattr(assistant, "DISPATCH_SESSION_ROOTS", [_empty_home / "no-dispatch-here"])
     yield
 
 
@@ -89,7 +157,7 @@ def _model_usage_is_never_real(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _account_usage_is_never_real(monkeypatch, tmp_path_factory):
+def _account_usage_is_never_real(monkeypatch, _empty_home):
     """The usage collector may read the account's usage from Anthropic with Claude Code's login
 . No test may touch the network or
     the real login on this PC: the default login path points at a folder that does not exist, and
@@ -97,7 +165,7 @@ def _account_usage_is_never_real(monkeypatch, tmp_path_factory):
     HTTP function of their own."""
     from pantheon.hud import account
 
-    missing = tmp_path_factory.mktemp("no-login") / "absent" / "login.json"
+    missing = _empty_home / "absent" / "login.json"
     monkeypatch.setattr(account, "default_credentials_path", lambda cfg: missing)
 
     def _no_network(*args, **kwargs):

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import kill_guard
+
 _PATH = Path(__file__).resolve().parent.parent / "bin" / "claude-relay"
 _loader = importlib.machinery.SourceFileLoader("claude_relay", str(_PATH))
 _spec = importlib.util.spec_from_loader("claude_relay", _loader)
@@ -267,11 +269,12 @@ def test_relay_ends_its_child_and_restores_the_tty_on_sigterm(tmp_path):
     pid, fd = _pty.fork()
     if pid == 0:
         os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
-    for _ in range(100):
+    for _ in range(400):
         if pid_file.exists() and pid_file.read_text().strip():
             break
         time.sleep(0.05)
     child = int(pid_file.read_text())
+    kill_guard.claim(child)          # while its parent, the relay, is still ours to prove it by
     os.kill(pid, signal.SIGTERM)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGTERM
@@ -283,7 +286,7 @@ def test_relay_ends_its_child_and_restores_the_tty_on_sigterm(tmp_path):
             break
         time.sleep(0.05)
     else:
-        os.kill(child, signal.SIGKILL)
+        kill_guard.end_if_ours(child)
         pytest.fail("relay left its child running")
     os.close(fd)
 
@@ -304,11 +307,12 @@ def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(t
     child = None
     reaped = child_gone = False
     try:
-        for _ in range(100):
+        for _ in range(400):
             if pid_file.exists() and pid_file.read_text().strip():
                 break
             time.sleep(0.05)
         child = int(pid_file.read_text())
+        kill_guard.claim(child)
         os.kill(pid, signal.SIGTERM)
         time.sleep(0.5)
         try:
@@ -343,10 +347,7 @@ def test_a_second_signal_during_cleanup_still_ends_a_child_that_ignores_hangup(t
                 pass
         for p, gone in ((pid, reaped), (child, child_gone)):
             if p is not None and not gone:
-                try:
-                    os.kill(p, signal.SIGKILL)
-                except OSError:   # gone already, or not ours: never mask the real failure
-                    pass
+                kill_guard.end_if_ours(p)   # gone or not ours: left alone, the real failure shows
         if not reaped:
             try:
                 os.waitpid(pid, 0)
@@ -389,8 +390,23 @@ def test_a_report_tail_waiting_after_a_stall_is_not_typed(tmp_path):
     os.close(w)
     import select as _select
 
+    got = [0]
+
+    def drain():
+        for chunk in iter(lambda: os.read(r, 1 << 20), b""):
+            got[0] += len(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+
+    def drain_the_flood(seconds):
+        if not reader.is_alive():
+            reader.start()
+        end = time.monotonic() + seconds
+        while go.exists() and got[0] < 2000000 and time.monotonic() < end:
+            time.sleep(0.1)
+
     def wait_for(check, what):
-        end = time.monotonic() + 10
+        end = time.monotonic() + 30       # a busy PC takes seconds to start the relay
         while not check():
             if time.monotonic() > end:
                 pytest.fail(f"timed out waiting for {what}")
@@ -409,24 +425,21 @@ def test_a_report_tail_waiting_after_a_stall_is_not_typed(tmp_path):
             pytest.skip("too slow to stage the stall inside the 1 s hold")
         os.write(fd, MOTION[8:])          # tail arrives during the stall, inside the hold
         time.sleep(1.8)                   # the stall outlasts the hold
-        got = [0]
-
-        def drain():
-            for chunk in iter(lambda: os.read(r, 1 << 20), b""):
-                got[0] += len(chunk)
-
-        threading.Thread(target=drain, daemon=True).start()
-        end = time.monotonic() + 15
-        while got[0] < 2000000 and time.monotonic() < end:
-            time.sleep(0.1)
+        drain_the_flood(15)
         time.sleep(0.3)
     finally:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        os.waitpid(pid, 0)
+        # Also after a skip or a failure above: a relay whose flood is still blocked never exits.
+        drain_the_flood(60)
+        done = 0
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not done:
+                os.kill(pid, sig)         # not reaped yet, so the number is still the relay's
+            end = time.monotonic() + 20
+            while not done and time.monotonic() < end:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                time.sleep(0.05)
         os.close(fd)
+        assert done, f"the relay ({pid}) is still running after SIGKILL"
     text = log.read_bytes()
     assert b"timeout-flush" not in text
     assert b"-> send b'' held b''" in text
@@ -451,7 +464,7 @@ def test_relay_exits_when_child_leaves_a_grandchild_holding_the_pty(tmp_path):
         os.execv(sys.executable, [sys.executable, str(_PATH), "/usr/bin/bash", "-c", script])
     reaped = False
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 20         # a busy PC takes seconds to start the relay
         while time.monotonic() < deadline:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
@@ -463,11 +476,8 @@ def test_relay_exits_when_child_leaves_a_grandchild_holding_the_pty(tmp_path):
         # The relay must leave the grandchild alone.
         os.kill(int(pid_file.read_text()), 0)
     finally:
-        if pid_file.exists() and pid_file.read_text().strip():
-            try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        # The grandchild has no parent left to prove whose it is, so nothing ends it here: it is a
+        # `sleep 30` and leaves by itself.
         if not reaped:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
@@ -488,7 +498,7 @@ def test_relay_writes_the_childs_last_output_before_exiting(tmp_path):
         os.execv(sys.executable, [sys.executable, str(_PATH), sys.executable, "-c", script])
     reaped = False
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:

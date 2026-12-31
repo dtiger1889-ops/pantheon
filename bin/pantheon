@@ -43,10 +43,12 @@
 #   from an agent or shell window, no prefix: F8 closes that window after a y/n (2026-10-08)
 # First run with no pantheon.toml: three plain questions (vault, projects folder, tmux session
 # name), then it writes the file and keeps going -- see pantheon/wizard.py.
-# This is always the real checkout this script lives in -- bin/pantheon is the canonical
-# launcher, never run from a worktree (tests/test_launcher_tmux.py drives this same file).
+# The checkout this script lives in. The desk runs the live checkout's copy; the launcher tests
+# (tests/test_launcher_tmux.py) drive the copy in whatever checkout they run from, worktrees too.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PY="$ROOT/.venv/bin/python"
+# The Python that runs the deck. PANTHEON_PYTHON is the test lane's override, like PANTHEON_SESSION:
+# a worktree has no .venv, so tests/tmux_harness.py points it at the Python running the tests.
+PY="${PANTHEON_PYTHON:-$ROOT/.venv/bin/python}"
 # The tmux session name. PANTHEON_SESSION lets the launcher test lane
 # (tests/test_launcher_tmux.py) drive this same script against a throwaway session.
 SESSION="${PANTHEON_SESSION:-pantheon}"
