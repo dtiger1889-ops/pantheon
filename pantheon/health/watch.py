@@ -72,7 +72,7 @@ STOPPING = "stopping"
 
 TASKKILL = "C:/Windows/System32/taskkill.exe"
 KILL_TIMEOUT_SECONDS = 30
-NATIVE_AGENTS = {"claude.exe", "codex.exe"}     # what `_end_native_agents` may end, nothing else
+NATIVE_AGENTS = {"claude.exe", "codex.exe"}     # what `stop.end_native_agents` may end, nothing else
 NATIVE_WAIT_SECONDS = 5
 LAUNCH_TIMEOUT_SECONDS = 120
 PLANNED_EVERY_SECONDS = 6 * 3600
@@ -1066,7 +1066,7 @@ class Watcher:
         Never a tree kill (`//T`): Windows follows saved parent numbers, which it reuses, so a
         stranger's program can count as a child. The list comes from /proc instead, and
         `stop.force_end` holds each process open while it checks and ends it. Native programs
-        started by native programs are not in /proc; `_end_native_agents` deals with those.
+        started by native programs are not in /proc; `stop.native_agents` finds the agents among them.
 
         The server's pids are saved ones: when it died in the meantime its numbers may belong to
         an unrelated program, so nothing is ended unless `/proc/<msys pid>/winpid` still reads the
@@ -1098,8 +1098,8 @@ class Watcher:
         entries = [stop_mod._proc(pid, table, proc_root) for pid in sorted(found)]
         natives = []
         if stop_mod.real_proc(proc_root):                   # read while their parents are still there
-            natives = self._native_agents([proc, *entries], {table[p][1] for p in mine if p in table},
-                                          {row[1] for row in table.values()})
+            natives = stop_mod.native_agents([proc, *entries], {table[p][1] for p in mine if p in table},
+                                             {row[1] for row in table.values()})
 
         def spawn(argv):
             return self.spawn(argv, KILL_TIMEOUT_SECONDS)
@@ -1109,7 +1109,9 @@ class Watcher:
                 stop_mod.force_end(entry, spawn, proc_root)
             for entry in stop_mod.rescan(entries, proc, True, proc_root, me):     # born meanwhile
                 stop_mod.force_end(entry, spawn, proc_root)
-            self._end_native_agents(natives, spawn)
+            # One that outlived the server would still be writing the conversation the restart is
+            # about to reopen.
+            stop_mod.end_native_agents(natives, spawn, self.sleep)
         finally:
             for held in [*natives, server_held]:
                 if held is not None:
@@ -1119,59 +1121,6 @@ class Watcher:
             self.sleep(1.0)
             waited += 1
         return not self.alive(msys_pid)
-
-    def _native_agents(self, procs: list[dict], keep_out: set, in_proc: set) -> list:
-        """The Claude and Codex programs running under `procs` that /proc does not show (npm's
-        `codex` is a node program that starts codex.exe), each held open. One that outlived the
-        server would still be writing the conversation the restart is about to reopen. Any other
-        native program there is left to exit by itself."""
-        roots = []
-        try:
-            for proc in procs:
-                held = winproc.hold(proc["winpid"])
-                if held is None:
-                    continue
-                if held.created == proc.get("created"):
-                    roots.append(held)
-                else:
-                    held.close()
-            agents = []
-            for held in winproc.below(roots, keep_out):
-                if held.name.lower() in NATIVE_AGENTS and held.pid not in in_proc:
-                    agents.append(held)
-                else:
-                    held.close()
-            return agents
-        except OSError as exc:
-            log.warning("could not list the native programs under the server: %s", exc)
-            return []
-        finally:
-            for held in roots:
-                held.close()
-
-    def _end_native_agents(self, natives: list, spawn: Callable) -> None:
-        """Give them a moment to leave with their parents, then end each one still running. They
-        have been held open since they were listed, so each number is still theirs."""
-        waited = 0
-        while any(h.alive() for h in natives) and waited < NATIVE_WAIT_SECONDS:
-            self.sleep(1.0)
-            waited += 1
-        for held in natives:
-            if not held.alive():
-                continue
-            log.warning("%s (%s) outlived the server; ending it", held.pid, held.name)
-            try:
-                spawn([TASKKILL if os.path.exists(TASKKILL) else "taskkill", "//F", "//PID", str(held.pid)])
-            except Exception as exc:
-                log.error("taskkill %s failed: %s", held.pid, exc)
-        waited = 0
-        while any(h.alive() for h in natives) and waited < NATIVE_WAIT_SECONDS:
-            self.sleep(1.0)
-            waited += 1
-        for held in natives:
-            if held.alive():
-                log.error("%s (%s) is still running after its forced end; its conversation may be "
-                          "open twice after the restart", held.pid, held.name)
 
     # ------------------------------------------------------------------ the loop
 

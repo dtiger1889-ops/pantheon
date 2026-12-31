@@ -161,8 +161,7 @@ def test_nothing_is_picked_up_under_a_listed_process_whose_numbers_were_both_reu
 
 class _Watcher:
     """Only what `Watcher.end_server` uses."""
-    end_server, _native_agents = watch.Watcher.end_server, watch.Watcher._native_agents
-    _end_native_agents = watch.Watcher._end_native_agents
+    end_server = watch.Watcher.end_server
 
     def __init__(self, proc_root):
         self.proc_root, self.ended, self.slept = str(proc_root), [], 0

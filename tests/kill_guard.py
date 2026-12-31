@@ -51,7 +51,9 @@ def _load_winproc():
     return module
 
 
-_hold = _load_winproc().hold
+_winproc = _load_winproc()
+_hold = _winproc.hold
+_created = _winproc.created
 
 
 class Claim(NamedTuple):
@@ -61,6 +63,7 @@ class Claim(NamedTuple):
 
 refused: list[str] = []            # every refusal, so one swallowed by an `except` still fails the test
 _claimed: dict[int, Claim] = {}
+_run_started: dict[tuple, Optional[int]] = {}
 _own_folder: Optional[Path] = None
 _root_pid = os.getpid()            # the test process; in a program it started, still the test process
 _installed_in: Optional[int] = None
@@ -96,7 +99,10 @@ def _started(pid: int) -> Optional[int]:
 
 
 def _is_newer_than_this_run(pid: int) -> bool:
-    mine, theirs = _started(_root_pid), _started(pid)
+    key = (PROC, _root_pid)
+    if _run_started.get(key) is None:                  # it never changes, and `stat` is slow to read
+        _run_started[key] = _started(_root_pid)
+    mine, theirs = _run_started[key], _started(pid)
     return mine is not None and theirs is not None and theirs >= mine
 
 
@@ -199,7 +205,14 @@ def claim_started_in(folder: str) -> list[int]:
             seen.add(pid)
             pid = parents.get(pid, 0)
         return False
-    asked = [pid for pid in parents if not is_the_runners(pid) and _is_newer_than_this_run(pid)]
+    # Windows' own start time only picks whom to ask: it is there at once, where one /proc/<pid>/stat
+    # takes some 35 ms. `_remember` still decides by `stat`, for the few that carry the mark.
+    since = _created(_number(_root_pid, "winpid"))
+
+    def may_be_newer(pid: int) -> bool:
+        at = _created(_number(pid, "winpid"))
+        return since is None or at is None or at >= since
+    asked = [pid for pid in parents if not is_the_runners(pid) and may_be_newer(pid)]
     return [pid for pid in asked if carries(pid) and _remember(pid, lambda: carries(pid))]
 
 
@@ -225,7 +238,9 @@ def check_kill(pid: int, sig: int) -> None:
         _refuse(f"os.kill({pid}, {sig}): a process group, not one process")
     exists = _number(pid, "winpid") is not None
     if exists and not is_ours(pid):
-        _refuse(f"os.kill({pid}, {sig})")
+        exists = _number(pid, "winpid") is not None    # or did it exit while it was being looked at?
+        if exists:
+            _refuse(f"os.kill({pid}, {sig})")
     # Held open from here on, so the number stays this process's until the signal is sent. One that
     # cannot be held is gone. Only a child this process has not reaped yet keeps its number anyway;
     # for any other the call must not go out at all, as somebody else may get the number first.

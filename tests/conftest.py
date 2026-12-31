@@ -11,6 +11,7 @@ hung client outlives the kill), the clients piled up (five in an hour), and the 
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 
 import pytest
@@ -53,6 +54,23 @@ def pytest_xdist_auto_num_workers(config):
     if any(not os.path.isdir(arg.split("::")[0]) for arg in config.args):
         return 0
     return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
+@pytest.hookimpl(optionalhook=True)       # pytest-xdist's hook, in the run that started the workers
+def pytest_testnodedown(node, error):
+    """Say how a worker died. pytest-xdist only says the connection was lost, which is the same for
+    a crash, a kill and a pipe closed under a worker that is still running."""
+    if not error:
+        return
+    worker = node.gateway._io.popen
+    try:
+        code = worker.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        how = "it is still running: only its connection was lost"
+    else:
+        name = signal.Signals(-code).name if code < 0 else ""
+        how = f"ended by signal {-code} ({name})" if code < 0 else f"exit code {code}"
+    print(f"\n[{node.gateway.id}] worker pid {worker.pid}: {how}", flush=True)
 
 
 @pytest.fixture(scope="session", autouse=True)

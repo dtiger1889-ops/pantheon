@@ -453,6 +453,29 @@ def test_stop_keeps_the_server_when_another_session_shares_it(started):
     assert result["server"] == "kept", result
 
 
+def test_a_real_server_is_ended_only_when_it_has_no_session_left(started):
+    """`end_empty_server` decides inside tmux: only a real one can say its format means that."""
+    from pathlib import Path
+
+    from pantheon import config as config_mod
+    from pantheon import stop as stop_mod
+
+    cfg = config_mod.Config(state_dir=str(started.state_dir), tmux_session=SESSION)
+    pid = int(started.tmux("display-message", "-p", "#{pid}").stdout)
+    server = stop_mod._proc(pid, stop_mod.scan(), Path("/proc"))
+
+    def end(record):
+        return stop_mod.end_empty_server(
+            cfg, record, lambda *a, tmux=None: started.tmux(*a),
+            lambda argv: pytest.fail("no forced end was needed"), time.sleep, time.monotonic, Path("/proc"))
+    assert end(server) == "kept"
+    started.tmux("set-option", "-g", "exit-empty", "off")
+    for name in started.sessions():
+        started.tmux("kill-session", "-t", f"={name}")
+    assert end({**server, "msys_pid": pid + 1}) == "kept"       # another server's number
+    assert end(server) == "ended"
+
+
 def test_stop_reads_when_the_real_session_was_made(started):
     """The reopen-after-stop guard needs the session's creation time from a real tmux: a fake
     hid that `display-message -t =name` answers blank."""

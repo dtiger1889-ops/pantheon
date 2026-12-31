@@ -85,6 +85,7 @@ class FakeTmux:
         self.fail_kill = set(fail_kill)
         self.calls = []
         self.on_kill = None
+        self.before_the_look = None
         # Queries tmux does not answer: "list-sessions", "list-windows -a", ... -- always, or only
         # once a kill-session has been sent.
         self.broken = set()
@@ -129,7 +130,14 @@ class FakeTmux:
             if self.on_kill:
                 self.on_kill(name)
             return _cp(0)
-        if cmd == "kill-server":
+        if cmd == "if-shell":            # "kill-server when this is server <pid> and it has no session"
+            if self.before_the_look:
+                self.before_the_look()
+            if self.server is None:
+                return _cp(1, "", "no server running on /tmp/x")
+            if self.sessions or f"#{{==:#{{pid}},{self.server}}}" not in args[2]:
+                return _cp(0, f"{stop.KEPT}\n")
+            self.calls.append(("kill-server",))
             return _cp(0)
         return _cp(1, "", "not faked")
 
@@ -617,6 +625,72 @@ def test_an_empty_dedicated_server_gets_kill_server_then_a_forced_end(tmp_path):
     assert "kill-server" in names
     assert ["//F", "//PID", "10010"] == rig.spawned[-1][1:]
     assert result["server"] == "ended"
+
+
+@pytest.mark.parametrize("what", ["a session opened", "another server"])
+def test_the_server_is_kept_when_it_is_not_empty_or_not_ours_at_the_last_moment(tmp_path, what):
+    """Whatever happened since the last look, the end is decided inside the server."""
+    rig = Rig(tmp_path)
+
+    def change():
+        if what == "a session opened":
+            rig.tmux.sessions.append(("main", ""))
+        else:
+            rig.tmux.server = 77
+    rig.tmux.before_the_look = change
+    result = rig.run()
+    assert not any(c[0] == "kill-server" for c in rig.tmux.calls)
+    assert result["server"] == "kept" and rig.proc.alive(10)
+
+
+def test_the_sessions_are_judged_by_the_one_window_list_tmux_gave(tmp_path, monkeypatch):
+    """The real row source used to ask tmux a second time, and no answer then hid a busy session."""
+    rig = _prepared_rig(tmp_path, rows=[_row()])
+    asked = []
+    monkeypatch.setattr(stop.tmuxctl, "list_windows", lambda *a, **k: pytest.fail("asked tmux again"))
+    monkeypatch.setattr(stop.tmuxctl, "parse_windows", lambda text: ["the list"])
+    monkeypatch.setattr(stop.full_mod, "current_rows",
+                        lambda cfg, windows=None: asked.append(windows) or
+                        [_row(status=AgentStatus.WORKING, last_action="Bash")])
+    _refused_nothing_ended(rig, rig.run(rows_source=None))
+    assert asked == [["the list"]]
+
+
+class _Native:
+    def __init__(self, pid, name, stays):
+        self.pid, self.name, self.stays, self.closed = pid, name, stays, False
+
+    def alive(self):
+        return self.stays
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_codex_that_outlives_its_parent_is_ended_and_one_that_stays_is_reported(tmp_path, monkeypatch):
+    """codex.exe runs under a node program: /proc shows neither it nor whose it is afterwards."""
+    rig = Rig(tmp_path)
+    goes, stays = _Native(501, "codex.exe", True), _Native(502, "codex.exe", True)
+    left_alone = _Native(503, "codex.exe", False)                  # left with its parent
+    real = stop.real_proc
+    monkeypatch.setattr(stop, "native_agents", lambda procs, keep_out, in_proc: [goes, stays, left_alone])
+    monkeypatch.setattr(stop, "ancestors", lambda *a, **k: [])
+    monkeypatch.setattr(stop, "force_end", lambda *a: False)
+    monkeypatch.setattr(stop.winproc, "created", lambda pid: None)
+    monkeypatch.setattr(stop, "real_proc", lambda root: True)
+    inner = rig.spawn
+
+    def spawn(argv):
+        if argv[-1] == "501":
+            goes.stays = False
+        return inner(argv) if argv[-1] not in ("501", "502") else rig.spawned.append(list(argv))
+    rig.spawn = spawn
+    result = rig.run()
+    monkeypatch.setattr(stop, "real_proc", real)
+    assert [a[-1] for a in rig.spawned if a[-1].startswith("50")] == ["501", "502"]
+    assert [p["winpid"] for p in result["left"] if p["winpid"] in (501, 502, 503)] == [502]
+    assert goes.closed and stays.closed and left_alone.closed
+    assert "codex.exe (pid 502)" in stop.summary(result)
 
 
 def test_an_unrelated_session_means_no_kill_server(tmp_path):

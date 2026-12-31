@@ -188,10 +188,14 @@ def list_windows(session: Optional[str] = None, tmux: Optional[str] = None) -> l
     args = ["list-windows", "-F", _FMT]
     args += ["-t", session] if session else ["-a"]
     cp = run(*args, tmux=tmux)
+    return parse_windows(cp.stdout) if cp.returncode == 0 else []
+
+
+def parse_windows(text: str) -> list[TmuxWindow]:
+    """tmux's answer to `list-windows -F _FMT`. For a caller that has to know whether tmux answered
+    at all, which `list_windows` does not say: it returns no windows either way."""
     out: list[TmuxWindow] = []
-    if cp.returncode != 0:
-        return out
-    for line in cp.stdout.splitlines():
+    for line in (text or "").splitlines():
         parts = line.split("|")
         if len(parts) < 6:
             continue

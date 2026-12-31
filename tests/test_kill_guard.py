@@ -57,6 +57,8 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(kill_guard, "PROC", proc)
     monkeypatch.setattr(kill_guard, "_claimed", {})
     monkeypatch.setattr(kill_guard, "_hold", Held)
+    monkeypatch.setattr(kill_guard, "_created", {9000: 100, 9001: 110, 9002: 120, 9003: 130, 9004: 50,
+                                                 9005: 140, 9006: 125, 9007: 141}.get)
     monkeypatch.setattr(kill_guard, "refused", [])      # refusals caused here on purpose
     monkeypatch.setattr(kill_guard, "_send", lambda pid, sig: sent.append((pid, sig)))
     return SimpleNamespace(proc=proc, sent=sent)
@@ -95,6 +97,25 @@ def test_a_number_nobody_holds_gets_no_signal_and_asking_is_allowed(lab):
     with pytest.raises(ProcessLookupError):
         kill_guard.check_kill(ME + 77, signal.SIGKILL)
     kill_guard.check_kill(STRANGER, 0)
+
+
+def test_one_that_exits_while_it_is_looked_at_is_gone_not_foreign(lab, monkeypatch):
+    def leaves(pid):
+        (lab.proc / str(pid) / "winpid").unlink()
+        return False
+    monkeypatch.setattr(kill_guard, "is_ours", leaves)
+    with pytest.raises(ProcessLookupError):
+        kill_guard.check_kill(GRANDCHILD, signal.SIGKILL)
+    assert kill_guard.refused == []
+
+
+def test_the_sweep_reads_the_slow_file_only_of_what_carries_the_mark(lab, tmp_path, monkeypatch):
+    for pid, folder in ((PANE, tmp_path / "tmux"), (STRANGER, tmp_path / "other")):
+        (lab.proc / str(pid) / "environ").write_text(f"TMUX_TMPDIR={folder}\0", encoding="utf-8")
+    read, real = [], kill_guard._started
+    monkeypatch.setattr(kill_guard, "_started", lambda pid: read.append(pid) or real(pid))
+    assert kill_guard.claim_started_in(str(tmp_path / "tmux")) == [PANE]
+    assert set(read) == {ME, PANE}
 
 
 def test_a_process_is_held_open_before_it_is_signalled(lab, monkeypatch):
