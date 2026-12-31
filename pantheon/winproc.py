@@ -53,6 +53,7 @@ class Held:
 
     def __init__(self, pid: int, handle, created: int, session: int, name: str = "") -> None:
         self.pid, self.created, self.session, self.name = pid, created, session, name
+        self.parent = 0                # the number of the held process `below` found it under
         self._handle = handle
 
     def alive(self) -> bool:
@@ -143,7 +144,7 @@ def _walk(roots: Iterable[Held], table: dict, get: Callable[[int], Optional[Held
             if child is None or child.created < parent.created or child.session != parent.session:
                 continue
             seen.add(pid)
-            child.name = table[pid][1]
+            child.name, child.parent = table[pid][1], parent.pid
             found.append(child)
             stack.append(child)
     return found

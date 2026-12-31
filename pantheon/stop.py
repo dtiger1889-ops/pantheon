@@ -91,6 +91,7 @@ CHANGED_AFTER_WATCHER = ("something started after you pressed stop; the freeze w
 SILENT_TMUX = "tmux did not answer; nothing was ended"
 SILENT_TMUX_AFTER_WATCHER = ("tmux did not answer; the freeze watcher was already ended "
                              "(pantheon --restart brings it back), nothing else was ended")
+PANES_UNKNOWN = "whose windows are left on the tmux server (tmux did not answer), so nothing in them was ended"
 WINDOWS_UNKNOWN = ("the processes in Pantheon's windows (tmux did not say which windows other "
                    "sessions share, so none was ended one by one; the sessions were still ended)")
 
@@ -1075,80 +1076,123 @@ def end_watcher(watcher: Optional[dict], kill: Callable, spawn: Callable,
 KEPT = "pantheon-kept"       # what tmux prints when `end_empty_server` leaves it alone
 
 
-def native_agents(procs: list[dict], keep_out: set, in_proc: set) -> list:
+class NativeAgents:
     """The Claude and Codex programs running under `procs` that /proc does not show (npm's `codex`
-    is a node program that starts codex.exe), each held open. Any other native program there is
-    left to exit by itself. Read it while the parents are still running: they are the only proof."""
-    roots = []
-    try:
-        for proc in procs:
-            held = winproc.hold(proc["winpid"])
-            if held is None:
-                continue
-            if held.created == proc.get("created"):
-                roots.append(held)
-            else:
-                held.close()
-        agents = []
-        for held in winproc.below(roots, keep_out):
-            if held.name.lower() in watch_mod.NATIVE_AGENTS and held.pid not in in_proc:
-                agents.append(held)
-            else:
-                held.close()
-        return agents
-    except OSError as exc:
-        log.warning("could not list the native programs under Pantheon: %s", exc)
-        return []
-    finally:
-        for held in roots:
-            held.close()
+    is a node program that starts codex.exe). Any other native program there is left to exit by
+    itself.
 
+    Made while the parents are still running. They and everything found under them stay held until
+    `close`, and Windows gives no held number away: so `look` can tell later whose child a program
+    is, one started after the first look included, even when its parent has ended. One whose parent
+    both started and ended between two looks is not found: nothing says whose it was."""
 
-def end_native_agents(natives: list, spawn: Callable, sleep: Callable) -> tuple[list[dict], list[dict]]:
-    """Give them a moment to leave with their parents, then end each one still running, and let go
-    of them. They have been held open since they were listed, so each number is still theirs.
-    (the ones a forced end was sent to, the ones still running)."""
-    def wait() -> None:
+    def __init__(self, procs: Iterable[dict], keep_out: set, in_proc: set) -> None:
+        self.keep_out, self.in_proc = set(keep_out), set(in_proc)
+        self.roots, self.under = [], []
+        try:
+            for proc in procs:
+                held = winproc.hold(proc["winpid"])
+                if held is not None:
+                    self.roots.append(held)
+                    if held.created != proc.get("created"):
+                        self.roots.pop().close()
+            self.look()
+        except BaseException:
+            self.close()
+            raise
+
+    def look(self) -> None:
+        try:
+            self.under += winproc.below([*self.roots, *self.under], self.keep_out)
+        except OSError as exc:
+            log.warning("could not list the native programs under Pantheon: %s", exc)
+
+    def leave_alone(self, winpids: Iterable[int]) -> None:
+        """These turned out to be somebody else's: forget them and all that was found under them,
+        by the parents seen then, as one in between may have ended since."""
+        self.look()
+        self.keep_out |= set(winpids)
+        more = True
+        while more:
+            more = {h.pid for h in self.under if h.parent in self.keep_out} - self.keep_out
+            self.keep_out |= more
+        for held in [*self.roots, *self.under]:
+            if held.pid in self.keep_out:
+                held.close()
+        self.roots = [h for h in self.roots if h.pid not in self.keep_out]
+        self.under = [h for h in self.under if h.pid not in self.keep_out]
+
+    def running(self) -> list:
+        return [h for h in self.under if h.name.lower() in watch_mod.NATIVE_AGENTS
+                and h.pid not in self.in_proc and h.alive()]
+
+    def _wait(self, sleep: Callable) -> None:
         waited = 0
-        while any(h.alive() for h in natives) and waited < watch_mod.NATIVE_WAIT_SECONDS:
+        while self.running() and waited < watch_mod.NATIVE_WAIT_SECONDS:
             sleep(1.0)
             waited += 1
-    forced = []
-    try:
-        wait()
-        for held in natives:
-            if not held.alive():
-                continue
-            log.warning("%s (%s) outlived its parent; ending it", held.pid, held.name)
-            forced.append(held)
-            try:
-                spawn([_taskkill(), "//F", "//PID", str(held.pid)])
-            except Exception as exc:
-                log.error("taskkill %s failed: %s", held.pid, exc)
-        wait()
-        left = [h for h in natives if h.alive()]
-        for held in left:
-            log.error("%s (%s) is still running after its forced end", held.pid, held.name)
-        return tuple([{"msys_pid": 0, "winpid": h.pid, "name": h.name} for h in some]
-                     for some in (forced, left))
-    finally:
-        for held in natives:
+
+    def end(self, spawn: Callable, sleep: Callable) -> tuple[list[dict], list[dict]]:
+        """Give them a moment to leave with their parents, then end each one still running.
+        (the ones a forced end was sent to, the ones still running)."""
+        forced = []
+        self._wait(sleep)
+        for _ in range(2):                     # twice, for one started while the first were ended
+            self.look()
+            new = [h for h in self.running() if h not in forced]
+            for held in new:
+                log.warning("%s (%s) outlived its parent; ending it", held.pid, held.name)
+                forced.append(held)
+                try:
+                    spawn([_taskkill(), "//F", "//PID", str(held.pid)])
+                except Exception as exc:
+                    log.error("taskkill %s failed: %s", held.pid, exc)
+            if new:
+                self._wait(sleep)
+        left = self.records()
+        for proc in left:
+            log.error("%s (%s) is still running", proc["winpid"], proc["name"])
+        return [self._record(h) for h in forced], left
+
+    @staticmethod
+    def _record(held) -> dict:
+        return {"msys_pid": 0, "winpid": held.pid, "name": held.name}
+
+    def records(self) -> list[dict]:
+        return [self._record(h) for h in self.running()]
+
+    def close(self) -> None:
+        for held in [*self.roots, *self.under]:
             held.close()
+        self.roots, self.under = [], []
 
 
-def end_empty_server(cfg: config_mod.Config, server: dict, run: Callable, spawn: Callable,
+def panes_elsewhere(cfg: config_mod.Config, run: Callable, own: Iterable[str]) -> Optional[set[int]]:
+    """The pane pids now in sessions that are not `own`: a window of Pantheon's can be linked into
+    another session at any moment, and is that session's from then on. None when tmux did not say."""
+    own = set(own)
+    cp = run("list-panes", "-a", "-F", "#{session_name}|#{pane_pid}", tmux=cfg.tools.tmux)
+    if not _ok(cp):
+        return None
+    rows = [line.strip().rpartition("|") for line in (cp.stdout or "").splitlines()]
+    return {int(pid) for name, _, pid in rows if name not in own and pid.isdigit()}
+
+
+def end_empty_server(cfg: config_mod.Config, server: dict, run: Callable,
                      sleep: Callable, clock: Callable, proc_root: Path) -> str:
     """A dedicated server still up after its sessions ended (a `-D` server can have exit-empty
-    off): `kill-server` when it shows NO session at all, then a forced end by verified pid.
-    Any session present -> leave it ("kept"); tmux did not answer -> leave it too ("no answer":
-    other sessions may still use it).
+    off): when it shows NO session at all it is told to leave once empty. Any session present ->
+    leave it ("kept"); tmux did not answer -> leave it too ("no answer": other sessions may still
+    use it); empty and still there after that -> "not ended", which the stop reports.
 
-    The look and the end are one command inside the server, so no session can open in between, and
-    a server that took this one's place on the socket is not the one that ends."""
+    Never by force and never `kill-server`: tmux acts on that a moment later. Either would take a
+    session opened in that moment with it. With `exit-empty` on it looks for itself, each time,
+    whether it is still empty. Only this server is told, not one that took its place on the socket."""
     if _sessions(cfg, run) is None:
         return "no answer"
     empty = f"#{{&&:#{{==:#{{pid}},{server['msys_pid']}}},#{{==:#{{S:x}},}}}}"
-    cp = run("if-shell", "-F", empty, "kill-server", f"display-message -p {KEPT}", tmux=cfg.tools.tmux)
+    cp = run("if-shell", "-F", empty, "set-option -s exit-empty on", f"display-message -p {KEPT}",
+             tmux=cfg.tools.tmux)
     if KEPT in (cp.stdout or ""):
         return "kept"
     if not _ok(cp) and is_alive(server, proc_root):
@@ -1156,7 +1200,8 @@ def end_empty_server(cfg: config_mod.Config, server: dict, run: Callable, spawn:
     _wait_gone([server], RECHECK_SECONDS, sleep, clock, proc_root)
     if not is_alive(server, proc_root):
         return "ended"
-    return "forced" if force_end(server, spawn, proc_root) else "not ended"
+    rows = _sessions(cfg, run)                 # did one open after all?
+    return "no answer" if rows is None else "kept" if rows else "not ended"
 
 
 def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, kill: Callable = os.kill,
@@ -1188,7 +1233,7 @@ def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, ki
                     "watcher": "not running", "claude": snapshot.get("claude") or [],
                     "no_id": snapshot.get("no_id") or [], "forced": [], "left": [],
                     "kept_linked": [], "unverified": [], "not_checked": []}
-    marked = False
+    marked, natives, natives_left = False, None, []
     try:
         # nothing has started since prepare that its yes does not cover
         changed, _rows = not_covered(cfg, snapshot, source, run)
@@ -1219,18 +1264,17 @@ def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, ki
         entries += [b for b in below if b["msys_pid"] not in listed and is_alive(b, proc_root)]
         record = _exit_record(server, table, proc_root)
         log.info("stop %s: sessions %s, server ends %s, %d process(es) recorded", op, own, ends, len(entries))
+        if real_proc(proc_root):               # while their parents are still there to prove it
+            mine = {me, *ancestors(me, table, stop_at=[server["msys_pid"]] if server else [])}
+            natives = NativeAgents(
+                entries, {table[p][1] for p in (mine | set(found.linked_panes)) if p in table},
+                {row[1] for row in table.values()})
         # still nothing new, read again right before anything of Pantheon's ends
         changed, rows = not_covered(cfg, snapshot, source, run)
         if changed:
             raise _Changed(changed)
         # a conversation opened since prepare ends too; its id is saved so it can be resumed
         result["claude"] = list(result["claude"]) + new_conversations(cfg, snapshot, rows)
-        natives = []
-        if real_proc(proc_root):               # while their parents are still there to prove it
-            now = scan(proc_root)
-            mine = {me, *ancestors(me, now, stop_at=[server["msys_pid"]] if server else [])}
-            natives = native_agents(entries, {now[p][1] for p in (mine | set(found.linked_panes)) if p in now},
-                                    {row[1] for row in now.values()})
         # (c) end the sessions
         _ended, failed = end_own_sessions(cfg, run, own)
         result["failed_sessions"] = failed
@@ -1246,19 +1290,40 @@ def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, ki
             server_root = not is_alive(server, proc_root)
         else:
             server_root = not _others_from(cfg.tmux_session, rows_now)
-        entries += rescan(entries, server, server_root, proc_root, me, found.linked_panes)
+        linked_panes = set(found.linked_panes)
+        # What is in another session's windows by now (linked since (b)) is that session's. A server
+        # with no session at all has none; one that does not say leaves everything as it is.
+        theirs = set()
+        if server and is_alive(server, proc_root) and rows_now != []:
+            theirs = panes_elsewhere(cfg, run, own)
+        if theirs is None:
+            log.warning("tmux did not say whose windows are left; nothing in them is ended")
+            result["not_checked"].append(PANES_UNKNOWN)
+            ours = [e for e in entries if e in below]
+            natives_left = natives.records() if natives else []
+        else:
+            if theirs - linked_panes:
+                kept = set()
+                for seen in (table, scan(proc_root)):      # then and now: one in between may be gone
+                    under = _descendants(theirs & set(seen), _children(seen), set(), linked_panes)
+                    kept |= {seen[p][1] for p in under}
+                log.info("left alone, now in another session: windows pids %s", sorted(kept))
+                entries = [e for e in entries if e["winpid"] not in kept]
+                if natives:
+                    natives.leave_alone(kept)
+            entries += rescan(entries, server, server_root, proc_root, me, linked_panes | theirs)
+            ours = entries
         # (f) each survivor, one at a time, by its own Windows pid
-        result["forced"] = [p for p in entries if force_end(p, spawn, proc_root)]
-        natives_forced, natives_left = end_native_agents(natives, spawn, sleep)
-        result["forced"] += natives_forced
+        result["forced"] = [p for p in ours if force_end(p, spawn, proc_root)]
+        if natives and theirs is not None:
+            natives_forced, natives_left = natives.end(spawn, sleep)
+            result["forced"] += natives_forced
         # (g) a server left up with no session at all
         server_kept = server_unanswered = False
         if server and is_alive(server, proc_root):
-            outcome = end_empty_server(cfg, server, run, spawn, sleep, clock, proc_root)
+            outcome = end_empty_server(cfg, server, run, sleep, clock, proc_root)
             server_kept = outcome in ("kept", "no answer")
             server_unanswered = outcome == "no answer"
-            if outcome == "forced":
-                result["forced"].append(server)
         # (h) look again; then the coverage pass
         if result["forced"]:
             sleep(RECHECK_SECONDS)
@@ -1292,6 +1357,9 @@ def run_stop(cfg: config_mod.Config, op: str, run: Optional[Callable] = None, ki
     except Exception as exc:
         log.exception("the stop failed")
         result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if natives:
+            natives.close()
     # (j)
     result["finished_at"] = _now_iso()
     release_lock(cfg, op)

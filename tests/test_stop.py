@@ -86,6 +86,7 @@ class FakeTmux:
         self.calls = []
         self.on_kill = None
         self.before_the_look = None
+        self.on_empty = None
         # Queries tmux does not answer: "list-sessions", "list-windows -a", ... -- always, or only
         # once a kill-session has been sent.
         self.broken = set()
@@ -116,6 +117,9 @@ class FakeTmux:
         if cmd == "list-windows":
             s = args[2].lstrip("=")
             return _cp(0, "".join(f"{i} {wn}\n" for i, (_w, wn) in enumerate(self.windows.get(s, []))))
+        if cmd == "list-panes" and "-a" in args:
+            return _cp(0, "".join(f"{s}|{p}\n" for s in names for wid, _ in self.windows.get(s, [])
+                                  for p in self.panes.get(wid, [])))
         if cmd == "list-panes":
             s = args[3].lstrip("=")
             if s not in names:
@@ -130,14 +134,17 @@ class FakeTmux:
             if self.on_kill:
                 self.on_kill(name)
             return _cp(0)
-        if cmd == "if-shell":            # "kill-server when this is server <pid> and it has no session"
+        if cmd == "if-shell":            # "exit-empty when this is server <pid> and it has no session"
             if self.before_the_look:
                 self.before_the_look()
             if self.server is None:
                 return _cp(1, "", "no server running on /tmp/x")
             if self.sessions or f"#{{==:#{{pid}},{self.server}}}" not in args[2]:
                 return _cp(0, f"{stop.KEPT}\n")
-            self.calls.append(("kill-server",))
+            assert args[3] == "set-option -s exit-empty on"      # never kill-server: see the code
+            self.calls.append(("exit-empty",))
+            if self.on_empty:
+                self.on_empty()
             return _cp(0)
         return _cp(1, "", "not faked")
 
@@ -162,6 +169,13 @@ class Rig:
         self.die_on_kill = True        # kill-session ends the pane processes (most of the time it does)
         self.taskkill_works = True
         self.tmux.on_kill = self._killed
+        self.leaves_when_empty = True
+        self.tmux.on_empty = self._emptied
+
+    def _emptied(self):
+        if self.leaves_when_empty:
+            self.proc.remove(10)
+            self.proc.remove(5)                      # the exit-record shell's `wait` returns
 
     def _killed(self, name):
         self.order.append(("kill-session", name))
@@ -471,13 +485,13 @@ def test_on_a_shared_server_the_rescan_adds_none_of_the_other_sessions_panes(tmp
     result = rig.run()
     assert result["server"] == "kept" and result["server_kept_for"] == ["main"]
     assert rig.proc.alive(60) and rig.proc.alive(61) and rig.proc.alive(10)
-    assert not any(c[0] == "kill-server" for c in rig.tmux.calls)
+    assert not any(c[0] == "exit-empty" for c in rig.tmux.calls)
     assert all(a[-1] not in ("10060", "10061", "10010") for a in rig.spawned)
 
 
 def _nothing_of_theirs_ended(rig, result):
     assert rig.proc.alive(60) and rig.proc.alive(61) and rig.proc.alive(10)
-    assert not any(c[0] == "kill-server" for c in rig.tmux.calls)
+    assert not any(c[0] == "exit-empty" for c in rig.tmux.calls)
     assert all(a[-1] not in ("10060", "10061", "10010") for a in rig.spawned)
     assert result["server"] == "kept" and "did not answer" in result["server_kept_for"][0]
     assert "Nothing left running" not in stop.summary(result)
@@ -512,7 +526,7 @@ def test_a_failed_session_query_at_discovery_ends_nothing(tmp_path, monkeypatch,
     rig.tmux.broken = {"list-sessions"}
     result = rig.run()
     assert result["refused"] and result["reason"].startswith("tmux did not answer")
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert rig.spawned == [] and all(rig.proc.alive(p) for p in (10, 20, 21, 30, 31))
     assert not watch.stop_path(rig.cfg).exists()
     text = stop.summary(result)
@@ -527,7 +541,7 @@ def test_a_failed_session_query_once_the_watcher_ended_still_ends_no_session(tmp
     result = rig.run(rows_source=lambda: [_row()])
     assert result["refused"] and result["watcher"] == "ended"
     assert "pantheon --restart" in result["reason"] and "pantheon --restart" in stop.summary(result)
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert rig.spawned == [] and not watch.stop_path(rig.cfg).exists()
 
 
@@ -610,21 +624,19 @@ def test_a_recycled_pid_is_not_ended(tmp_path):
 
 def test_the_server_is_still_running_when_its_pid_stays(tmp_path):
     rig = Rig(tmp_path)
-    rig.taskkill_works = False
-    rig.tmux.server = 10
+    rig.leaves_when_empty = False
     result = rig.run()
+    assert all(a[-1] != "10010" for a in rig.spawned)          # never by force: a session may open
     assert result["server"] == "still running"
     assert 10 in {p["msys_pid"] for p in result["left"]}
     assert "Still running:" in stop.summary(result) and "Nothing left running" not in stop.summary(result)
 
 
-def test_an_empty_dedicated_server_gets_kill_server_then_a_forced_end(tmp_path):
+def test_an_empty_dedicated_server_is_told_to_leave(tmp_path):
     rig = Rig(tmp_path)
     result = rig.run()
-    names = [c[0] for c in rig.tmux.calls]
-    assert "kill-server" in names
-    assert ["//F", "//PID", "10010"] == rig.spawned[-1][1:]
-    assert result["server"] == "ended"
+    assert "exit-empty" in [c[0] for c in rig.tmux.calls]
+    assert rig.spawned == [] and result["server"] == "ended"
 
 
 @pytest.mark.parametrize("what", ["a session opened", "another server"])
@@ -639,7 +651,7 @@ def test_the_server_is_kept_when_it_is_not_empty_or_not_ours_at_the_last_moment(
             rig.tmux.server = 77
     rig.tmux.before_the_look = change
     result = rig.run()
-    assert not any(c[0] == "kill-server" for c in rig.tmux.calls)
+    assert not any(c[0] == "exit-empty" for c in rig.tmux.calls)
     assert result["server"] == "kept" and rig.proc.alive(10)
 
 
@@ -656,48 +668,197 @@ def test_the_sessions_are_judged_by_the_one_window_list_tmux_gave(tmp_path, monk
     assert asked == [["the list"]]
 
 
-class _Native:
-    def __init__(self, pid, name, stays):
-        self.pid, self.name, self.stays, self.closed = pid, name, stays, False
+class _Handle:
+    def __init__(self, world, pid):
+        self.world, self.pid, self.name, self.session, self.closed = world, pid, "", 0, False
+        self.created = world.created[pid]
 
     def alive(self):
-        return self.stays
+        return self.world.running(self.pid)
 
     def close(self):
         self.closed = True
 
 
+class _Windows:
+    """The Windows side of a rig: its /proc programs plus native ones /proc does not show, each with
+    a parent number and a start time. pantheon/winproc.py's own rules run over it."""
+
+    def __init__(self, rig, monkeypatch):
+        self.rig, self.native, self.stubborn, self.handles = rig, {}, set(), []
+        self.created = {}
+        for d in rig.proc.root.iterdir():
+            self.created[int((d / "winpid").read_text())] = 10
+        self.ended = {}
+        real_below, inner = stop.winproc.below, rig.spawn
+        monkeypatch.setattr(stop, "real_proc", lambda root: True)
+        monkeypatch.setattr(stop.winproc, "hold", self.hold)
+        monkeypatch.setattr(stop.winproc, "created",
+                            lambda pid: self.created.get(pid) if self.running(pid) else None)
+        monkeypatch.setattr(stop.winproc, "below", lambda roots, keep_out=(): real_below(
+            roots, keep_out, table=lambda: {p: v for p, v in self.native.items() if self.running(p)},
+            opener=self.hold))
+
+        def spawn(argv):
+            pid = int(argv[-1])
+            if pid in self.native:
+                rig.spawned.append(list(argv))
+                if pid not in self.stubborn:
+                    self.ended[pid] = True
+                return _cp(0)
+            return inner(argv)
+        rig.spawn = spawn
+
+    def start(self, pid, parent, name="codex.exe", at=20):
+        self.native[pid], self.created[pid] = (parent, name), at
+
+    def running(self, pid):
+        return pid not in self.ended if pid in self.native else self.rig.proc.by_winpid(pid) is not None
+
+    def hold(self, pid):
+        if not pid or not self.running(pid):
+            return None
+        self.handles.append(_Handle(self, pid))
+        return self.handles[-1]
+
+    def sent(self):
+        return [int(a[-1]) for a in self.rig.spawned if int(a[-1]) in self.native]
+
+
 def test_a_codex_that_outlives_its_parent_is_ended_and_one_that_stays_is_reported(tmp_path, monkeypatch):
     """codex.exe runs under a node program: /proc shows neither it nor whose it is afterwards."""
     rig = Rig(tmp_path)
-    goes, stays = _Native(501, "codex.exe", True), _Native(502, "codex.exe", True)
-    left_alone = _Native(503, "codex.exe", False)                  # left with its parent
-    real = stop.real_proc
-    monkeypatch.setattr(stop, "native_agents", lambda procs, keep_out, in_proc: [goes, stays, left_alone])
-    monkeypatch.setattr(stop, "ancestors", lambda *a, **k: [])
-    monkeypatch.setattr(stop, "force_end", lambda *a: False)
-    monkeypatch.setattr(stop.winproc, "created", lambda pid: None)
-    monkeypatch.setattr(stop, "real_proc", lambda root: True)
-    inner = rig.spawn
-
-    def spawn(argv):
-        if argv[-1] == "501":
-            goes.stays = False
-        return inner(argv) if argv[-1] not in ("501", "502") else rig.spawned.append(list(argv))
-    rig.spawn = spawn
+    world = _Windows(rig, monkeypatch)
+    world.start(501, 10031)
+    world.start(502, 10031)
+    world.start(503, 10031, name="python.exe")                     # not an agent: leaves by itself
+    world.start(504, 999)                                          # somebody else's
+    world.start(505, 10031, at=5)                                  # older than the parent it names
+    world.stubborn = {502}
     result = rig.run()
-    monkeypatch.setattr(stop, "real_proc", real)
-    assert [a[-1] for a in rig.spawned if a[-1].startswith("50")] == ["501", "502"]
-    assert [p["winpid"] for p in result["left"] if p["winpid"] in (501, 502, 503)] == [502]
-    assert goes.closed and stays.closed and left_alone.closed
+    assert world.sent() == [501, 502]
+    assert [p["winpid"] for p in result["left"]] == [502]
     assert "codex.exe (pid 502)" in stop.summary(result)
+    assert world.handles and all(h.closed for h in world.handles)
+
+
+def test_a_codex_started_while_the_stop_is_under_way_is_ended_too(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+
+    def on_kill(name):
+        world.start(501, 10031)                                    # its parent ends right after
+        Rig._killed(rig, name)
+    rig.tmux.on_kill = on_kill
+    rig.run()
+    assert not rig.proc.alive(31) and world.sent() == [501]
+
+
+def test_a_window_linked_into_another_session_meanwhile_is_left_alone(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+    world.start(501, 10031)
+    world.start(502, 10021)
+
+    def on_kill(name):
+        rig.tmux.sessions.append(("main", ""))
+        rig.tmux.windows["main"] = [("@2", "agent")]               # panes 30 and 31 are main's now
+    rig.tmux.on_kill = on_kill
+    result = rig.run()
+    assert rig.proc.alive(30) and rig.proc.alive(31) and world.running(501)
+    assert not rig.proc.alive(20) and not rig.proc.alive(21) and world.sent() == [502]
+    assert result["server"] == "kept" and result["left"] == []
+
+
+def test_a_stop_that_breaks_off_lets_go_of_what_it_held(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+    world.start(501, 10031)
+
+    def on_kill(name):
+        raise UnicodeDecodeError("utf-8", b"x", 0, 1, "bad answer")
+    rig.tmux.on_kill = on_kill
+    result = rig.run()
+    assert "UnicodeDecodeError" in result["error"] and world.sent() == []
+    assert world.handles and all(h.closed for h in world.handles)
+
+
+def test_the_sessions_are_judged_last_right_before_they_end(tmp_path, monkeypatch):
+    """Nothing slow may come between the last look at the sessions and their end."""
+    rig = _prepared_rig(tmp_path, rows=[_row()])
+    world, order = _Windows(rig, monkeypatch), []
+    real_below, real_covered = stop.winproc.below, stop.not_covered
+    monkeypatch.setattr(stop.winproc, "below", lambda *a, **k: order.append("look") or real_below(*a, **k))
+    monkeypatch.setattr(stop, "not_covered", lambda *a: order.append("judge") or real_covered(*a))
+    inner = rig.tmux.on_kill
+    rig.tmux.on_kill = lambda name: (order.append("end"), inner(name))
+    rig.run(rows_source=lambda: [_row()])
+    assert world.handles and order[:order.index("end") + 1] == ["judge", "look", "judge", "end"]
+
+
+def test_a_session_that_opens_after_the_server_was_told_to_leave_keeps_it(tmp_path):
+    rig = Rig(tmp_path)
+    rig.tmux.on_empty = lambda: rig.tmux.sessions.append(("main", ""))
+    result = rig.run()
+    assert result["server"] == "kept" and rig.proc.alive(10) and rig.spawned == []
+
+
+def test_a_server_that_falls_silent_after_it_was_told_to_leave_is_not_forced(tmp_path):
+    rig = Rig(tmp_path)
+    rig.tmux.on_empty = lambda: rig.tmux.broken.add("list-sessions")
+    result = rig.run()
+    assert result["server"] == "kept" and rig.proc.alive(10) and rig.spawned == []
+
+
+@pytest.mark.parametrize("silent", [{"list-panes -a"}, {"list-panes -a", "list-sessions"}])
+def test_when_tmux_does_not_say_whose_windows_are_left_nothing_in_them_is_ended(tmp_path, monkeypatch, silent):
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+    world.start(501, 10031)
+
+    def on_kill(name):
+        rig.tmux.sessions.append(("main", ""))
+        rig.tmux.windows["main"] = [("@2", "agent")]
+        rig.tmux.broken |= silent
+    rig.tmux.on_kill = on_kill
+    result = rig.run()
+    assert rig.spawned == [] and world.running(501) and rig.proc.alive(31)
+    said = stop.summary(result)
+    assert "tmux did not answer" in said and "codex.exe (pid 501)" in said
+
+
+def test_a_linked_window_keeps_a_codex_whose_node_has_ended(tmp_path, monkeypatch):
+    """The parent seen before is what ties it to the window; nothing shows it any more."""
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+    world.start(500, 10030, name="node.exe")
+    world.start(501, 500, at=30)
+    world.start(502, 10031)                                        # 31 is in the window too, and ends
+
+    def on_kill(name):
+        rig.tmux.sessions.append(("main", ""))
+        rig.tmux.windows["main"] = [("@2", "agent")]
+        world.ended[500] = True
+        rig.proc.remove(31)
+    rig.tmux.on_kill = on_kill
+    rig.run()
+    assert world.sent() == [] and world.running(501) and world.running(502)
+
+
+def test_a_first_look_that_fails_lets_go_of_what_it_opened(tmp_path, monkeypatch):
+    rig = Rig(tmp_path)
+    world = _Windows(rig, monkeypatch)
+    monkeypatch.setattr(stop.winproc, "below", lambda *a, **k: (_ for _ in ()).throw(ValueError("odd")))
+    result = rig.run()
+    assert "ValueError" in result["error"] and not rig.tmux.killed_any
+    assert world.handles and all(h.closed for h in world.handles)
 
 
 def test_an_unrelated_session_means_no_kill_server(tmp_path):
     rig = Rig(tmp_path, sessions=[("pantheon", ""), ("main", "")],
               windows={"pantheon": [("@1", "DECK"), ("@2", "agent")], "main": []})
     result = rig.run()
-    assert not any(c[0] == "kill-server" for c in rig.tmux.calls)
+    assert not any(c[0] == "exit-empty" for c in rig.tmux.calls)
     assert result["server"] == "kept"
 
 
@@ -793,7 +954,7 @@ def test_something_new_before_the_marker_refuses_and_ends_nothing(tmp_path, what
     assert result["refused"] and result["changed"]
     assert not watch.stop_path(rig.cfg).exists()
     assert rig.signals == [] and rig.spawned == [] and rig.proc.alive(70)
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert not stop.lock_path(rig.cfg).exists()
     assert stop.read_result(rig.cfg)["refused"] is True
     text = stop.summary(result)
@@ -807,7 +968,7 @@ def test_something_new_while_the_watcher_ends_refuses_before_any_session(tmp_pat
     result = rig.run(rows_source=lambda: next(reads))
     assert result["refused"] and result["watcher"] == "ended"
     assert not watch.stop_path(rig.cfg).exists(), "the marker would keep a restarted watcher away"
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert rig.spawned == [] and rig.proc.alive(20) and rig.proc.alive(31)
     assert not stop.lock_path(rig.cfg).exists()
     assert "pantheon --restart brings it back" in stop.summary(result)
@@ -815,7 +976,7 @@ def test_something_new_while_the_watcher_ends_refuses_before_any_session(tmp_pat
 
 def _refused_nothing_ended(rig, result):
     assert result["refused"] and result["changed"]
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert rig.spawned == [] and rig.proc.alive(31)
 
 
@@ -1049,5 +1210,5 @@ def test_dry_run_ends_and_writes_nothing(tmp_path):
     text = stop.dry_run(rig.cfg, run=rig.tmux, rows_source=lambda: [_row()], proc_root=rig.proc.root)
     assert "sessions it would end: pantheon" in text and "pantheon-research" in text
     assert "processes under Pantheon: 4" in text
-    assert not any(c[0] in ("kill-session", "kill-server") for c in rig.tmux.calls)
+    assert not any(c[0] in ("kill-session", "exit-empty") for c in rig.tmux.calls)
     assert rig.spawned == [] and not Path(rig.cfg.state_dir).exists()

@@ -72,7 +72,7 @@ STOPPING = "stopping"
 
 TASKKILL = "C:/Windows/System32/taskkill.exe"
 KILL_TIMEOUT_SECONDS = 30
-NATIVE_AGENTS = {"claude.exe", "codex.exe"}     # what `stop.end_native_agents` may end, nothing else
+NATIVE_AGENTS = {"claude.exe", "codex.exe"}     # what `stop.NativeAgents` may end, nothing else
 NATIVE_WAIT_SECONDS = 5
 LAUNCH_TIMEOUT_SECONDS = 120
 PLANNED_EVERY_SECONDS = 6 * 3600
@@ -296,6 +296,7 @@ class Watcher:
         self.clock = clock
         self.sleep = sleep
         self.alive = alive
+        self.outlived: list[dict] = []         # agents the last forced end of a server left running
         self.kill = kill
         self.proc_root = proc_root
         self.root = Path(root or config_mod.PROJECT_ROOT)
@@ -1035,7 +1036,11 @@ class Watcher:
             log.exception("the restart after the freeze failed")
             result = {"error": f"the restart failed ({type(exc).__name__})", "resumed": [], "failed": []}
         # 6. alert the result
-        self.alert("Pantheon restarted", restart_summary("Pantheon restarted after a freeze", result or {}))
+        text = restart_summary("Pantheon restarted after a freeze", result or {})
+        if self.outlived:                      # it may still write to a conversation that was reopened
+            text += "; still running from before and could not be ended: " + ", ".join(
+                p["name"] for p in self.outlived)
+        self.alert("Pantheon restarted", text)
         self.next_snapshot = self.next_sample = 0.0
 
     def on_stall(self, folder: Optional[Path], now: float) -> None:
@@ -1066,7 +1071,7 @@ class Watcher:
         Never a tree kill (`//T`): Windows follows saved parent numbers, which it reuses, so a
         stranger's program can count as a child. The list comes from /proc instead, and
         `stop.force_end` holds each process open while it checks and ends it. Native programs
-        started by native programs are not in /proc; `stop.native_agents` finds the agents among them.
+        started by native programs are not in /proc; `stop.NativeAgents` finds the agents among them.
 
         The server's pids are saved ones: when it died in the meantime its numbers may belong to
         an unrelated program, so nothing is ended unless `/proc/<msys pid>/winpid` still reads the
@@ -1092,18 +1097,17 @@ class Watcher:
                     server_held.close()
                 log.warning("windows %s could not be proven to be the saved server; nothing ended", winpid)
                 return False
-        me = os.getpid()
-        mine = {me, *stop_mod.ancestors(me, table, stop_at=[msys_pid])}
-        found = stop_mod._descendants([msys_pid], stop_mod._children(table), skip={msys_pid}, prune=mine)
-        entries = [stop_mod._proc(pid, table, proc_root) for pid in sorted(found)]
-        natives = []
-        if stop_mod.real_proc(proc_root):                   # read while their parents are still there
-            natives = stop_mod.native_agents([proc, *entries], {table[p][1] for p in mine if p in table},
-                                             {row[1] for row in table.values()})
-
         def spawn(argv):
             return self.spawn(argv, KILL_TIMEOUT_SECONDS)
+        natives, self.outlived = None, []
         try:
+            me = os.getpid()
+            mine = {me, *stop_mod.ancestors(me, table, stop_at=[msys_pid])}
+            found = stop_mod._descendants([msys_pid], stop_mod._children(table), skip={msys_pid}, prune=mine)
+            entries = [stop_mod._proc(pid, table, proc_root) for pid in sorted(found)]
+            if stop_mod.real_proc(proc_root):               # read while their parents are still there
+                natives = stop_mod.NativeAgents([proc, *entries], {table[p][1] for p in mine if p in table},
+                                                {row[1] for row in table.values()})
             stop_mod.force_end(proc, spawn, proc_root)      # first: a dead server starts nothing new
             for entry in entries:
                 stop_mod.force_end(entry, spawn, proc_root)
@@ -1111,9 +1115,10 @@ class Watcher:
                 stop_mod.force_end(entry, spawn, proc_root)
             # One that outlived the server would still be writing the conversation the restart is
             # about to reopen.
-            stop_mod.end_native_agents(natives, spawn, self.sleep)
+            if natives:
+                self.outlived = natives.end(spawn, self.sleep)[1]
         finally:
-            for held in [*natives, server_held]:
+            for held in (natives, server_held):
                 if held is not None:
                     held.close()
         waited = 0

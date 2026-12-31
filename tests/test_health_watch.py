@@ -515,6 +515,19 @@ def test_a_frozen_server_that_could_not_be_ended_is_not_restarted_beside(tmp_pat
     assert "nothing was restarted" in rig.toasts[-1][1]
 
 
+def test_an_agent_that_could_not_be_ended_is_named_in_the_restart_alert(tmp_path):
+    rig = Rig(tmp_path, outcomes=["ok"] + ["timeout"] * 4)
+    rig.w.cycle()
+
+    def end_server(server):
+        rig.w.outlived = [{"msys_pid": 0, "winpid": 5, "name": "codex.exe"}]
+        return True
+    rig.w.end_server = end_server
+    _freeze(rig)
+    assert len(rig.restarts) == 1
+    assert rig.toasts[-1][1].endswith("still running from before and could not be ended: codex.exe")
+
+
 def test_the_freeze_log_signal_goes_only_to_the_saved_server(tmp_path):
     """The saved number is another tmux's by now: its name is right, its Windows number is not."""
     rig = Rig(tmp_path, outcomes=["ok", "timeout"], freeze_log=True)

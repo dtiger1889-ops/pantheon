@@ -466,8 +466,7 @@ def test_a_real_server_is_ended_only_when_it_has_no_session_left(started):
 
     def end(record):
         return stop_mod.end_empty_server(
-            cfg, record, lambda *a, tmux=None: started.tmux(*a),
-            lambda argv: pytest.fail("no forced end was needed"), time.sleep, time.monotonic, Path("/proc"))
+            cfg, record, lambda *a, tmux=None: started.tmux(*a), time.sleep, time.monotonic, Path("/proc"))
     assert end(server) == "kept"
     started.tmux("set-option", "-g", "exit-empty", "off")
     for name in started.sessions():
